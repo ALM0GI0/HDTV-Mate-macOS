@@ -52,19 +52,18 @@ The project is experimental, especially its ATSC 3.0 playback support. Not every
 - macOS 13 Ventura or newer is specified by the app's `Info.plist`.
 - An internet connection for the first source build, because the packaging script downloads and builds several dependencies.
 
-The repository is named `HDTV-Mate-macOS-Intel` because the currently distributed build is intended for Intel Macs. The full packaging script selects the architecture of the Mac on which it runs (`x86_64` on Intel, `arm64` on Apple Silicon). The Apple Silicon packaging path is present in the script but should be considered less tested than the Intel build.
+The packaging script builds for the architecture of the Mac it runs on (`x86_64` on Intel, `arm64` on Apple Silicon). Releases include both, built automatically on GitHub's Intel and Apple Silicon Macs.
 
 ## Install a prebuilt release
 
-Check the [GitHub Releases](https://github.com/ALM0GI0/HDTV-Mate-macOS-Intel/releases) page for a packaged download. Each release has `HDTV-Mate-Intel.zip` for Intel Macs and `HDTV-Mate-Apple-Silicon.zip` for M-series Macs.
+Check the [GitHub Releases](https://github.com/ALM0GI0/HDTV-Mate-macOS/releases) page for a packaged download. Each release has a disk image for each kind of Mac: `HDTV-Mate-Apple-Silicon.dmg` for M-series Macs and `HDTV-Mate-Intel.dmg` for Intel Macs. (Apple menu → About This Mac shows which you have.)
 
-1. Download the ZIP for your Mac from the release.
-2. Double-click the ZIP to extract it.
-3. Move `HDTV Mate.app` into your Applications folder.
-4. Connect the GTMedia HDTV Mate and an antenna.
-5. Open the app and scan for channels.
+1. Download the DMG for your Mac and double-click it.
+2. Drag **HDTV Mate** onto the **Applications** folder, then eject the disk image.
+3. Connect the GTMedia HDTV Mate and an antenna.
+4. Open the app (see [First launch and macOS security](#6-first-launch-and-macos-security)) and scan for channels.
 
-If no prebuilt ZIP is available, build the app from source using the instructions below.
+If no prebuilt download is available, build the app from source using the instructions below.
 
 ## Build from source
 
@@ -96,8 +95,8 @@ The Swift package manifest uses Swift tools version 5.9.
 ### 2. Clone the repository
 
 ```bash
-git clone https://github.com/ALM0GI0/HDTV-Mate-macOS-Intel.git
-cd HDTV-Mate-macOS-Intel
+git clone https://github.com/ALM0GI0/HDTV-Mate-macOS.git
+cd HDTV-Mate-macOS
 ```
 
 ### 3. Build the complete application
@@ -151,7 +150,7 @@ git tag v0.2
 git push origin v0.2
 ```
 
-Both builds run (about 15 minutes the first time, less once their dependencies are cached), and a release named after the tag appears on the Releases page with both ZIPs attached. To build without releasing, open the **Actions** tab, choose **Build and release**, and click **Run workflow**; the ZIPs are attached to that run.
+Both builds run (about 15 minutes the first time, less once their dependencies are cached), and a release named after the tag appears on the Releases page with both DMGs attached. To build without releasing, open the **Actions** tab, choose **Build and release**, and click **Run workflow**; the DMGs are attached to that run.
 
 ### 5. Install the built app
 
@@ -168,13 +167,13 @@ Connect the GTMedia HDTV Mate and antenna, then open **HDTV Mate**. Use the app'
 
 ### 6. First launch and macOS security
 
-The packaging script applies an ad-hoc code signature. It does not Developer ID sign or notarize the application by default. On another Mac, Gatekeeper may therefore require a manual first launch:
+The packaging script applies an ad-hoc code signature. It does not Developer ID sign or notarize the application by default. On another Mac, Gatekeeper therefore blocks the first launch:
 
-1. In Finder, Control-click (or right-click) **HDTV Mate.app**.
-2. Choose **Open**.
-3. Confirm **Open** when macOS asks.
+1. Open **HDTV Mate** from Applications. macOS says it can't be opened; click **Done**.
+2. Open **System Settings → Privacy & Security** and scroll down to **Security**.
+3. Click **Open Anyway** next to the HDTV Mate message (it appears for about an hour after the blocked launch), then confirm.
 
-If macOS still blocks the app, check **System Settings → Privacy & Security** for the option to allow it.
+On macOS 13 and 14 you can instead Control-click the app in Applications, choose **Open**, and confirm.
 
 Only bypass Gatekeeper for a build you trust and have obtained from a trusted source.
 

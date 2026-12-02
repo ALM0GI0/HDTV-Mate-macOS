@@ -22,7 +22,7 @@ Only clear (non-DRM) services can be played.
 import argparse, gzip, json, os, queue, re, shutil, struct, subprocess, sys, tempfile, threading, time, zlib
 
 LLS_ADDR, LLS_PORT = "224.0.23.60", 4937
-INIT_TOI = 0xFFFFFFFF
+INIT_TOI = 0xFFFFFFFF          # usual init-segment TOI; the S-TSID EFDT can declare another
 EARLY_KEEP = 3                 # media objects per track held while waiting for the SLS
 # The open-source AC-4 decoder sometimes rejects a frame (~33 ms of audio). Without
 # padding, the decoded audio comes up short each time, the player's small live
@@ -199,6 +199,19 @@ def parse_sls(blob):
     return parts
 
 
+def init_toi(ls):
+    """TOI of the init segment, from the LS's EFDT (<fdt:File Content-Location="..init.." TOI="..."/>).
+    Stations change it (WNET/WLIW moved from 0xFFFFFFFF to 0xFFFFFFFE in Nov 2026)."""
+    files = re.findall(r"<(?:\w+:)?File\b[^>]*>", ls)
+    for f in files:
+        loc, t = attr(f, "Content-Location") or "", attr(f, "TOI")
+        if t and t.isdigit() and "init" in loc.lower():
+            return int(t)
+    if len(files) == 1 and (attr(files[0], "TOI") or "").isdigit():
+        return int(attr(files[0], "TOI"))
+    return INIT_TOI
+
+
 def build_tracks(parts):
     """From S-TSID + MPD -> {tsi: {repId, type, lang, codecs, role}}."""
     stsid = next((v for k, v in parts.items() if "S-TSID" in v), "")
@@ -222,7 +235,8 @@ def build_tracks(parts):
         rep = attr(mi.group(0), "repId") if mi else None
         ctype = attr(mi.group(0), "contentType") if mi else None
         info = dict(reps.get(rep, {}))
-        info.update({"rep": rep, "type": ctype or info.get("mime", "").split("/")[0]})
+        info.update({"rep": rep, "type": ctype or info.get("mime", "").split("/")[0],
+                     "init_toi": init_toi(ls.group(0))})
         tracks[tsi] = info
     return tracks
 
@@ -281,14 +295,18 @@ class Track:
         if gate is not None:
             gate.tracks.append(self)
         self.tsi, self.info, self.sink = tsi, info, sink
+        self.init_toi = info.get("init_toi", INIT_TOI)
         self.init = None
         self.started = False
         self.last = -1
         self.pending = {}
         self.segs = 0
 
+    def is_init(self, toi):
+        return toi == self.init_toi or toi == INIT_TOI
+
     def on_object(self, toi, data):
-        if toi == INIT_TOI:
+        if self.is_init(toi):
             if self.init is None:
                 self.init = data
             return
@@ -538,9 +556,9 @@ def main():
                 sinks.append(tracks[audio].sink)
             for k, t in tracks.items():
                 held = early.get(k, {})
-                if INIT_TOI in held:
-                    t.on_object(INIT_TOI, held[INIT_TOI])
-                for toi_ in sorted(x for x in held if x != INIT_TOI):
+                for toi_ in [x for x in held if t.is_init(x)]:          # init first
+                    t.on_object(toi_, held[toi_])
+                for toi_ in sorted(x for x in held if not t.is_init(x)):
                     t.on_object(toi_, held[toi_])
             if early:
                 log("replayed %d object(s) received before the track list"
@@ -559,7 +577,8 @@ def main():
                 if obj is not None:
                     keep = early.setdefault(tsi, {})
                     keep[toi] = obj
-                    media = sorted(k for k in keep if k != INIT_TOI)
+                    # init TOIs sit at the top of the range (0xFFFFFFxx); keep them
+                    media = sorted(k for k in keep if k < 0xFFFFFF00)
                     for k in media[:-EARLY_KEEP]:
                         del keep[k]
             continue

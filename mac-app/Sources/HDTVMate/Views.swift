@@ -881,8 +881,8 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560)
-        .fixedSize(horizontal: false, vertical: true)
+        // Flexible size: the window can be resized and the form scrolls when it's taller than the window.
+        .frame(minWidth: 480, idealWidth: 580, maxWidth: 900, minHeight: 320, idealHeight: 640, maxHeight: .infinity)
     }
 }
 

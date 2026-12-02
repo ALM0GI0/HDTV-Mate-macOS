@@ -1,17 +1,14 @@
-
 # Builds the shareable HDTV Mate app for Intel and Apple Silicon Macs.
 #
 #   Push a tag like v0.2 -> builds both and publishes a GitHub release.
 #   Actions > Run workflow -> builds both and attaches the downloads to the run.
 #
-# Intel:
-#   HDTV-Mate-Intel.zip
-#
-# Apple Silicon:
+# Downloads (drag-to-Applications disk images):
+#   HDTV-Mate-Intel.dmg
 #   HDTV-Mate-Apple-Silicon.dmg
 #
-# Apple Silicon is packaged as an unsigned DMG, similar to Metrolist.
-# No paid Apple Developer account, Developer ID signing, or notarization required.
+# The DMGs are unsigned: no paid Apple Developer account, Developer ID signing,
+# or notarization required. Users approve the app once in Privacy & Security.
 #
 # Shareable builds contain generic IT9303 firmware and no AC-4 decoder.
 # Users import stock firmware and install the AC-4 decoder from Settings.
@@ -84,88 +81,64 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash mac-app/package.sh
 
-      # Apple Silicon only:
-      # Convert the existing app ZIP into an unsigned DMG.
-      - name: Package Apple Silicon DMG
-        if: matrix.kind == 'Apple-Silicon'
+      # Turn the app into a drag-to-Applications DMG (unsigned, like the zip;
+      # no paid Apple Developer account, Developer ID or notarization needed).
+      - name: Package DMG
         shell: bash
+        env:
+          KIND: ${{ matrix.kind }}
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
 
-          ZIP="mac-app/dist/HDTV-Mate-Apple-Silicon.zip"
-          DMG="mac-app/dist/HDTV-Mate-Apple-Silicon.dmg"
-
+          ZIP="mac-app/dist/HDTV-Mate-$KIND.zip"
+          DMG="mac-app/dist/HDTV-Mate-$KIND.dmg"
           WORK="$RUNNER_TEMP/hdtv-mate-dmg"
-          UNPACKED="$WORK/unpacked"
           STAGING="$WORK/staging"
 
-          # Start with a clean staging directory.
-          rm -rf "$WORK"
+          [[ -f "$ZIP" ]] || { echo "ERROR: $ZIP was not created."; exit 1; }
+          rm -rf "$WORK" "$DMG"
+          mkdir -p "$WORK/unpacked" "$STAGING"
 
-          mkdir -p "$UNPACKED"
-          mkdir -p "$STAGING"
-          mkdir -p "mac-app/dist"
-
-          # Make sure the original package exists.
-          if [[ ! -f "$ZIP" ]]; then
-            echo "ERROR: Apple Silicon ZIP was not created."
-            exit 1
-          fi
-
-          # Extract the application.
-          ditto -x -k "$ZIP" "$UNPACKED"
-
-          # Locate HDTV Mate.app.
-          APP_SOURCE="$(find "$UNPACKED" \
-            -type d \
-            -name "HDTV Mate.app" \
-            -print -quit)"
-
+          # ditto keeps the bundle's signature, permissions and symlinks intact.
+          ditto -x -k "$ZIP" "$WORK/unpacked"
+          APP_SOURCE="$(find "$WORK/unpacked" -type d -name "HDTV Mate.app" -print -quit)"
           if [[ -z "$APP_SOURCE" ]]; then
-            echo "ERROR: HDTV Mate.app was not found inside the ZIP."
-            find "$UNPACKED" -maxdepth 4 -print
+            echo "ERROR: HDTV Mate.app was not found inside $ZIP."
+            find "$WORK/unpacked" -maxdepth 4 -print
             exit 1
           fi
-
-          echo "Found application: $APP_SOURCE"
-
-          # Copy the application into the DMG staging folder.
-          # ditto preserves macOS bundle metadata and resources.
           ditto "$APP_SOURCE" "$STAGING/HDTV Mate.app"
-
-          # Create an Applications shortcut.
           ln -s /Applications "$STAGING/Applications"
 
-          # Build a compressed, unsigned DMG.
-          hdiutil create \
-            -volname "HDTV Mate" \
-            -srcfolder "$STAGING" \
-            -ov \
-            -format UDZO \
-            "$DMG"
-
-          # Verify that the disk image is readable.
+          # hdiutil sometimes fails on CI runners with "Resource busy"; retry a few times.
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "HDTV Mate $VERSION" -srcfolder "$STAGING" \
+                 -fs HFS+ -format UDZO -imagekey zlib-level=9 -ov "$DMG"; then
+              break
+            fi
+            [[ $attempt == 5 ]] && { echo "ERROR: hdiutil create failed 5 times."; exit 1; }
+            echo "hdiutil create failed (attempt $attempt); retrying in 10 s..."
+            rm -f "$DMG"
+            sleep 10
+          done
           hdiutil verify "$DMG"
 
-          echo "Apple Silicon DMG created successfully:"
+          # Mount it and check the app inside still has a valid signature.
+          MNT="$WORK/mnt"
+          mkdir -p "$MNT"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null
+          codesign --verify --deep --strict "$MNT/HDTV Mate.app"
+          hdiutil detach -quiet "$MNT" || hdiutil detach -force -quiet "$MNT"
+
+          echo "Created:"
           ls -lh "$DMG"
 
-      # Keep Intel distribution unchanged.
-      - name: Upload Intel ZIP
-        if: matrix.kind == 'Intel'
+      - name: Upload DMG
         uses: actions/upload-artifact@v4
         with:
-          name: HDTV-Mate-Intel
-          path: mac-app/dist/HDTV-Mate-Intel.zip
-          if-no-files-found: error
-
-      # Upload the new Apple Silicon DMG.
-      - name: Upload Apple Silicon DMG
-        if: matrix.kind == 'Apple-Silicon'
-        uses: actions/upload-artifact@v4
-        with:
-          name: HDTV-Mate-Apple-Silicon
-          path: mac-app/dist/HDTV-Mate-Apple-Silicon.dmg
+          name: HDTV-Mate-${{ matrix.kind }}
+          path: mac-app/dist/HDTV-Mate-${{ matrix.kind }}.dmg
           if-no-files-found: error
 
   release:
@@ -196,24 +169,17 @@ jobs:
           cat > notes.md <<'EOF'
           ## Downloads
 
-          - **HDTV-Mate-Intel.zip** - Intel Macs
-          - **HDTV-Mate-Apple-Silicon.dmg** - Apple Silicon (M1, M2, M3, M4 and newer)
+          - **HDTV-Mate-Apple-Silicon.dmg**: Apple Silicon Macs (M1, M2, M3, M4 and newer)
+          - **HDTV-Mate-Intel.dmg**: Intel Macs
+
+          Not sure which you have? Apple menu > About This Mac: "Chip: Apple M…" means Apple Silicon, "Processor: … Intel" means Intel.
 
           ## Installation
 
-          ### Intel Macs
-
-          1. Download HDTV-Mate-Intel.zip.
-          2. Unzip the download.
-          3. Move HDTV Mate.app into Applications.
-
-          ### Apple Silicon Macs
-
-          1. Download HDTV-Mate-Apple-Silicon.dmg.
-          2. Double-click the DMG.
-          3. Drag HDTV Mate.app into Applications.
-          4. Eject the DMG.
-          5. Open HDTV Mate.
+          1. Download the DMG for your Mac and double-click it.
+          2. Drag **HDTV Mate** onto the **Applications** folder.
+          3. Eject the disk image.
+          4. Open HDTV Mate from Applications, plug in the GTMedia HDTV Mate and an antenna, and click Scan.
 
           ## macOS security notice
 
@@ -231,6 +197,7 @@ jobs:
           6. Confirm that you want to open the application.
 
           The Open Anyway option is normally available for about one hour after the initial blocked launch.
+          On macOS 13 and 14 you can instead Control-click the app in Applications and choose Open.
 
           ## ATSC 3.0 audio
 

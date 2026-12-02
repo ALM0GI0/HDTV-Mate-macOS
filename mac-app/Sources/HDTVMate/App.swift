@@ -50,6 +50,7 @@ struct HDTVMateApp: App {
         Settings {
             SettingsView().environmentObject(tv)
         }
+        .windowResizability(.contentMinSize)     // resizable down to the form's minimum size
     }
 }
 
