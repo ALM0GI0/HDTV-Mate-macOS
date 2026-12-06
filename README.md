@@ -289,4 +289,15 @@ Reception and playback depend on the tuner, firmware, antenna, local broadcast c
 
 ## Licensing
 
-There is currently no top-level `LICENSE` file in this repository. Do not assume that the absence of a license grants permission to reuse, modify, or redistribute the project. The driver documentation identifies its derived driver code as GPL-2.0-only, and bundled firmware and third-party components may have separate terms. Review and document the applicable licenses before redistributing source or application bundles.
+HDTV Mate is open source. Most of it is under the **MIT License**, but the low-level tuner driver is derived from Linux GPL code and stays under the GPL.
+
+| Part | License |
+|---|---|
+| The macOS app (`mac-app/`), the Python tools (`driver/tools/`), build scripts, the GitHub workflow and documentation | **MIT**: see [`LICENSE`](LICENSE). Use, change, share or sell it however you like; just keep the copyright notice. |
+| The tuner driver: `driver/src/`, `driver/vendor/` and `driver/shim/` | **GPL-2.0-only**: see [`driver/LICENSE`](driver/LICENSE). It is derived from the [cxd28xx](https://github.com/koreapyj/cxd28xx) Linux driver, so it can't be relicensed. You may reuse and change it, but if you share it (or a program built from it), you must share its source under the GPL too. `driver/shim/dvb_frontend_uapi.h` is a Linux kernel header under its own LGPL-2.1+ notice. |
+| `driver/dvb-usb-it9303-01.fw` | ITE's IT9303 firmware from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware), redistributed under its own license there. |
+| `driver/dvb-usb-hdtvmate.fw` | Firmware extracted from GTMEDIA's Android app. It belongs to its owners and is **not** covered by the MIT license. Release builds don't include it. |
+
+### Released apps
+
+The downloadable app bundles the GPL driver plus third-party components, each under its own license: the mpv player libraries (from [IINA](https://iina.io)'s release, GPL), FFmpeg (LGPL), a Python runtime from [python-build-standalone](https://github.com/astral-sh/python-build-standalone) (PSF license) and libusb (LGPL-2.1). Because of the GPL parts, anyone who redistributes the app must keep its source available, which this repository does.
