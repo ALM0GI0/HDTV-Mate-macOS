@@ -106,6 +106,37 @@ struct VideoInfo: Equatable {
     }
 }
 
+/// One audio track of the channel being watched. ATSC 3.0: the station's tracks as
+/// announced by atsc3play.py (id = ROUTE TSI; switching restarts the stream with that
+/// track). ATSC 1.0: mpv's tracks (id = mpv track id; switching is instant).
+struct AudioTrack: Identifiable, Hashable {
+    let id: Int
+    let lang: String
+    let role: String
+    let detail: String
+
+    var title: String {
+        let code = lang.trimmingCharacters(in: .whitespaces)
+        var name = code.isEmpty || code == "und" ? "Audio" : (Locale.current.localizedString(forLanguageCode: code) ?? code.uppercased())
+        let r = role.lowercased()
+        if r.contains("description") || r.contains("descriptive") { name += " (described video)" }
+        else if r.contains("commentary") { name += " (commentary)" }
+        return name
+    }
+}
+
+/// A short message over the picture, optionally with one action button.
+struct Notice: Identifiable, Equatable {
+    enum Kind { case info, success, warning, error }
+    let id = UUID()
+    let text: String
+    let kind: Kind
+    let actionTitle: String?
+    let action: (() -> Void)?
+
+    static func == (a: Notice, b: Notice) -> Bool { a.id == b.id }
+}
+
 /// Where new recordings are saved.
 enum RecordPlace: String, CaseIterable {
     case movies, tunerCard, folder
@@ -138,32 +169,72 @@ struct Timeshift: Equatable {
     var length: Double { max(0, end - start) }
 }
 
+/// Values that change several times a second (signal stats, playback position, decoder
+/// details). They live apart from TVModel so only the views that show them redraw, not
+/// the whole window, the sidebar and the menus.
+final class LiveInfo: ObservableObject {
+    @Published var stats = Stats()
+    @Published var history: [StatPoint] = []
+    @Published var video = VideoInfo()
+    @Published var timeshift: Timeshift?
+}
+
+/// The pause & rewind state the menus and buttons need; changes only on transitions.
+struct Transport: Equatable {
+    var available = false       // a seekable buffer exists
+    var paused = false
+    var atLive = true
+    var canSkipForward = false
+}
+
 final class TVModel: ObservableObject {
     static let shared = TVModel()
+    let live = LiveInfo()
+    private let power = PowerAssertions()
+    private var nowPlaying: NowPlaying?
 
     let player = MPVPlayer()
 
     @Published var channels: [Channel] = []
     @Published var playing: Channel?
-    @Published var stats = Stats()
-    @Published var history: [StatPoint] = []
+    var stats: Stats {
+        get { live.stats }
+        set { live.stats = newValue }
+    }
+    var history: [StatPoint] {
+        get { live.history }
+        set { live.history = newValue }
+    }
     @Published var log: [String] = []
     @Published var status = "Pick a channel"
     @Published var videoStarted = false
     @Published var scanning = false
     @Published var scanMessage = ""
     @Published var tunerConnected = false
-    @Published var video = VideoInfo()
+    var video: VideoInfo {
+        get { live.video }
+        set { live.video = newValue }
+    }
     private var infoTimer: Timer?
-    @Published var notice: String?
+    @Published var notice: Notice?
     @Published var recordingURL: URL?
     @Published var lastRecording: URL?
     @Published var captionsOn = true {
-        didSet { player.set("sub-visibility", captionsOn ? "yes" : "no") }
+        didSet { player.set("sub-visibility", showCaptions ? "yes" : "no") }
     }
-    @Published var audioLang = "" {
-        didSet { if oldValue != audioLang, let ch = playing, ch.isATSC3 { play(ch, force: true) } }
+    /// ATSC 3.0 captions come as a separate TTML track the app doesn't show yet; what mpv
+    /// finds inside the 3.0 video is only stray caption metadata, drawn as garbage text.
+    var captionsAvailable: Bool { playing?.isATSC3 != true }
+    private var showCaptions: Bool { captionsOn && captionsAvailable
     }
+    /// Tracks of the channel being watched, and the one playing.
+    @Published var audioTracks: [AudioTrack] = []
+    @Published var audioTrackID: Int?
+    /// Language to prefer on ATSC 3.0 (the last one picked); "" = the station's main track.
+    private var preferredAudioLang = ""
+    /// ATSC 3.0 track picked per channel (TSI), so the choice sticks when you come back.
+    private var pickedTSI: [String: Int] = [:]
+    private var lastTrackListJSON: String?
     @Published var volume: Double {
         didSet {
             player.set("volume", String(Int(volume)))
@@ -175,6 +246,10 @@ final class TVModel: ObservableObject {
     }
     @Published var now = Date()
     @Published var recordingStart: Date?
+    /// The signal details panel on the right of the TV window.
+    @Published var showInspector: Bool = UserDefaults.standard.bool(forKey: "showInspector") {
+        didSet { UserDefaults.standard.set(showInspector, forKey: "showInspector") }
+    }
     @Published var showDRM: Bool {
         didSet { UserDefaults.standard.set(showDRM, forKey: "showDRM") }
     }
@@ -206,9 +281,21 @@ final class TVModel: ObservableObject {
     }
     @Published var convertingCount = 0
     private var warnedLowSpace = false
+    private var lastRecordedSize: Int64 = 0
+    private var lastGrowth = Date()
+    /// Bumped whenever a recording is saved, so the Recordings window rescans.
+    @Published var recordingsChanged = 0
     @Published var driverPath: String {
-        didSet { UserDefaults.standard.set(driverPath, forKey: "driverPath"); loadChannels() }
+        didSet {
+            UserDefaults.standard.set(driverPath, forKey: "driverPath")
+            // Typing a path in Settings: reload once the typing stops, not on every keystroke.
+            driverReload?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.loadChannels() }
+            driverReload = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        }
     }
+    private var driverReload: DispatchWorkItem?
 
     private var logFile: FileHandle?
     private let tunerMonitor = TunerMonitor()
@@ -275,12 +362,27 @@ final class TVModel: ObservableObject {
         return e
     }
 
+    /// Extra windows (menus, toolbar, notices and the test hook all open them through this).
+    enum Sheet: String, Identifiable {
+        case guide, log, recordings
+        var id: String { rawValue }
+    }
+    /// Set to ask the main window to open one of the extra windows; it resets it to nil.
+    @Published var sheet: Sheet?
+
+    /// Why the last channel stopped on its own (shown with Try Again), and which channel.
+    @Published var failure: String?
+    @Published var failedChannel: Channel?
+    /// An ATSC 3.0 channel is playing without sound because there's no AC-4 decoder.
+    @Published var noAudioDecoder = false
+    private var scanCancelled = false
+
     @Published var setupBusy = false
     @Published var setupMessage = ""
     private var setupJob: Job?
     private var lastError: String?
 
-    private static let statRe = try! NSRegularExpression(pattern: #"\[\s*(\d+)s\]\s+(\S+)\s+RF\s+(-?[\d.]+) dBm\s+SNR\s+(-?[\d.]+) dB"#)
+    private static let statRe = try! NSRegularExpression(pattern: #"\[\s*(\d+)s\]\s+(\S+)\s+RF\s+(-?[\d.]+) dBm\s+SNR\s+(-?[\d.]+ dB|\?)"#)
     private static let berRe = try! NSRegularExpression(pattern: #"BER\(preBCH\)\s+([0-9.eE+-]+)"#)
     private static let mbpsRe = try! NSRegularExpression(pattern: #"TS\s+([\d.]+) Mbps"#)
     private static let teiRe = try! NSRegularExpression(pattern: #"TEI (\d+)\s+CC-err (\d+)"#)
@@ -304,9 +406,22 @@ final class TVModel: ObservableObject {
             self?.now = Date()
             self?.maybeRefreshGuide()
         }
-        player.onPlaybackStart = { [weak self] in self?.videoStarted = true }
+        player.onPlaybackStart = { [weak self] in
+            guard let self = self, self.playing != nil else { return }
+            if !self.videoStarted { self.showBanner() }
+            self.videoStarted = true
+        }
+        player.onEndFile = { [weak self] unexpected in
+            // The pipeline exiting is handled in jobExited; this catches mpv giving up on a
+            // stream that is still arriving (the picture would just stay black).
+            guard let self = self, unexpected, self.playing != nil, self.videoStarted, self.job != nil else { return }
+            self.lastError = "The picture stopped (the player couldn't read the stream)."
+            self.job?.terminate()
+        }
         player.onLog = { [weak self] line in
             guard let self = self, self.playing != nil else { return }
+            // the caption decoder repeats this for every frame of some stations; it says nothing useful
+            if line.contains("cc_dec: Data ignored") { return }
             self.appendLog(line)
         }
         loadChannels()
@@ -319,6 +434,7 @@ final class TVModel: ObservableObject {
         infoTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.refreshPlayerState()
         }
+        nowPlaying = NowPlaying(tv: self)
     }
 
     // MARK: pause & rewind
@@ -328,34 +444,59 @@ final class TVModel: ObservableObject {
         return base.appendingPathComponent("HDTV Mate/Timeshift", isDirectory: true).path
     }()
 
-    @Published var timeshift: Timeshift?
+    var timeshift: Timeshift? {
+        get { live.timeshift }
+        set { live.timeshift = newValue }
+    }
+    @Published private(set) var transport = Transport()
     @Published var timeshiftMinutes: Int {
         didSet {
             UserDefaults.standard.set(timeshiftMinutes, forKey: "timeshiftMinutes")
             player.configureTimeshift(minutes: timeshiftMinutes, dir: TVModel.timeshiftDir)
+            if timeshiftMinutes == 0 && transport.paused { player.set("pause", "no") }
             if playing != nil { showNotice("The new pause buffer takes effect when you change channels.") }
         }
     }
+    /// Where the last skip was aimed, so quick repeated presses add up.
+    private var seekTarget: (time: Double, at: Date)?
+    private var warnedBufferFull = false
 
     private func refreshPlayerState() {
         let snap: [String: String] = playing == nil ? [:] : player.infoSnapshot()
         let info: VideoInfo = playing == nil ? VideoInfo() : VideoInfo(snap)
         if info != video { video = info }
+        updateMPVAudioTracks(snap)
+        let paused = playing != nil && snap["pause"] == "yes"
         var ts: Timeshift? = nil
         if videoStarted, let pos = snap["time-pos"].flatMap(Double.init),
            let start = snap["buffer-start"].flatMap(Double.init), let end = snap["buffer-end"].flatMap(Double.init) {
-            ts = Timeshift(start: min(start, pos), end: max(end, pos), pos: pos, paused: snap["pause"] == "yes")
+            ts = Timeshift(start: min(start, pos), end: max(end, pos), pos: pos, paused: paused)
         }
         if ts != timeshift { timeshift = ts }
+        let tr = Transport(available: ts != nil && timeshiftMinutes > 0, paused: paused,
+                           atLive: ts?.atLive ?? !paused, canSkipForward: ts.map { !$0.atLive && $0.behind >= 2 } ?? false)
+        if tr != transport { transport = tr }
+        // Paused so long the buffer is nearly full: mpv would stop reading and the live
+        // stream would be cut. Play on from where you are instead.
+        if paused, let t = ts, timeshiftMinutes > 0, t.behind > Double(timeshiftMinutes * 60) - 45 {
+            if !warnedBufferFull {
+                warnedBufferFull = true
+                player.set("pause", "no")
+                showNotice("The pause buffer is full, so playback has resumed.", kind: .warning)
+            }
+        } else if !paused {
+            warnedBufferFull = false
+        }
+        power.update(watching: playing != nil && !paused, working: recordingURL != nil || convertingCount > 0)
     }
 
     var canTimeshift: Bool { playing != nil && videoStarted && timeshiftMinutes > 0 }
 
     func togglePause() {
         guard playing != nil, videoStarted else { return }
-        let paused = timeshift?.paused ?? false
+        let paused = transport.paused
         if !paused && timeshiftMinutes == 0 {
-            showNotice("Turn on Pause & rewind in Settings to pause live TV.")
+            showNotice("Turn on Pause & Rewind in Settings to pause live TV.", action: ("Settings…", { TVModel.openSettings() }))
             return
         }
         player.set("pause", paused ? "no" : "yes")
@@ -365,20 +506,24 @@ final class TVModel: ObservableObject {
     /// Jump `seconds` back (negative) or forward within the buffer.
     func skip(_ seconds: Double) {
         guard canTimeshift, let t = timeshift else { return }
-        if seconds > 0 && t.behind < 2 { return }
-        seek(to: t.pos + seconds)
+        var from = t.pos
+        if let last = seekTarget, Date().timeIntervalSince(last.at) < 1.5 { from = last.time }
+        if seconds > 0 && t.end - from < 2 { return }
+        seek(to: from + seconds)
     }
 
     /// Seek to a playback time, clamped to what's buffered (1 s short of live).
     func seek(to time: Double) {
         guard canTimeshift, let t = timeshift else { return }
         let target = min(t.end - 1, max(t.start, time))
+        seekTarget = (target, Date())
         player.command(["seek", String(format: "%.3f", target), "absolute"])
         soonRefresh()
     }
 
     func goLive() {
         guard canTimeshift, let t = timeshift else { return }
+        seekTarget = nil
         player.command(["seek", String(format: "%.3f", t.end - 1), "absolute"])
         player.set("pause", "no")
         soonRefresh()
@@ -405,12 +550,23 @@ final class TVModel: ObservableObject {
         }
     }
 
-    func showNotice(_ text: String) {
+    /// Show a message over the picture. Plain notices fade after 3 s; ones with an action
+    /// stay 7 s, errors 9 s (or until dismissed). VoiceOver reads them out.
+    func showNotice(_ text: String, kind: Notice.Kind = .info, action: (title: String, run: () -> Void)? = nil) {
         noticeHide?.cancel()
-        notice = text
-        let work = DispatchWorkItem { [weak self] in self?.notice = nil }
+        let n = Notice(text: text, kind: kind, actionTitle: action?.title, action: action?.run)
+        notice = n
+        let secs: Double = kind == .error ? 9 : (action != nil ? 7 : 3.5)
+        let work = DispatchWorkItem { [weak self] in if self?.notice?.id == n.id { self?.notice = nil } }
         noticeHide = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + secs, execute: work)
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    func dismissNotice() {
+        noticeHide?.cancel()
+        notice = nil
     }
 
     static func mhz(_ rf: Int) -> Int {
@@ -435,6 +591,7 @@ final class TVModel: ObservableObject {
     // MARK: guide refresh
 
     @Published var guideRefreshing = false
+    private var lastGuideAttempt: Date?
     @Published var guideMessage = ""
     private var idleSince = Date()
     private static let guideInterval: TimeInterval = 2 * 3600
@@ -459,6 +616,8 @@ final class TVModel: ObservableObject {
         guard job == nil, playing == nil, !scanning, tunerConnected, driverOK,
               Date().timeIntervalSince(idleSince) > 90,
               channels.contains(where: { !$0.isATSC3 }) else { return }
+        // don't retry more than every 20 min if refreshes keep getting interrupted
+        if let tried = lastGuideAttempt, Date().timeIntervalSince(tried) < 20 * 60 { return }
         let age: TimeInterval = lastGuideRefresh.map { Date().timeIntervalSince($0) } ?? .infinity
         let runningOut: Bool = (guideHoursLeft ?? 0) < 4 && age > 20 * 60
         if age > TVModel.guideInterval || runningOut { refreshGuide() }
@@ -468,7 +627,7 @@ final class TVModel: ObservableObject {
     /// channel cancels it (the tuner is needed for playback).
     func refreshGuide() {
         guard job == nil, !scanning, driverOK else { return }
-        lastGuideRefresh = Date()
+        lastGuideAttempt = Date()
         guideRefreshing = true
         guideMessage = "Updating guide…"
         let cmd = "cd \(shq(effectiveDriver)) && python3 tools/guide.py refresh"
@@ -497,16 +656,24 @@ final class TVModel: ObservableObject {
 
     // MARK: channel list helpers
 
-    /// Channels in sidebar order: ATSC 3.0 first, then ATSC 1.0; DRM ones only if enabled.
+    /// Channels by section: ATSC 3.0 first, then ATSC 1.0; DRM ones only if enabled.
     var visibleChannels: [Channel] {
         let vis = channels.filter { showDRM || !$0.isDRM }
         return ["3.0", "1.0"].flatMap { std in vis.filter { $0.std == std } }
     }
 
+    /// Exactly the sidebar's order: favorites first, then ATSC 3.0, then ATSC 1.0.
+    /// Channel up/down walks this list, so it always matches what you see.
+    var sidebarChannels: [Channel] {
+        let vis = visibleChannels
+        return vis.filter { favorites.contains($0.id) } + vis.filter { !favorites.contains($0.id) }
+    }
+
     /// The same station on the other broadcast standard (ATSC 3.0 <-> 1.0), if the scan found it.
     /// Matched by virtual channel number (e.g. 13.1), else by station name.
-    var counterpart: Channel? {
-        guard let ch = playing else { return nil }
+    var counterpart: Channel? { playing.flatMap { counterpart(of: $0) } }
+
+    func counterpart(of ch: Channel) -> Channel? {
         let others: [Channel] = channels.filter { $0.std != ch.std && !$0.isDRM }
         if let same = others.first(where: { $0.vchan == ch.vchan }) { return same }
         let name: String = ch.name.trimmingCharacters(in: .whitespaces).lowercased()
@@ -514,18 +681,156 @@ final class TVModel: ObservableObject {
         return others.first { $0.name.trimmingCharacters(in: .whitespaces).lowercased() == name }
     }
 
+    /// Close to dropping out. ATSC 1.0: SNR under ~15.5 dB (8VSB fails near 15 dB).
+    /// ATSC 3.0 has no fixed SNR threshold (it depends on the station's modulation), so it
+    /// warns when error correction starts leaving errors (pre-BCH BER above zero) or when
+    /// video segments were lost in the last 15 s.
     var weakSignal: Bool {
-        guard playing != nil, stats.t > 2 else { return false }
+        guard let ch = playing, stats.t > 2 else { return false }
         if !stats.locked { return true }
-        return playing?.isATSC3 == false && (stats.snr ?? 99) < 15.5
+        if ch.isATSC3 {
+            if let lost = segmentsLostAt, Date().timeIntervalSince(lost) < 15 { return true }
+            return berBadCount >= 2
+        }
+        return (stats.snr ?? 99) < 15.5
     }
+    private var segmentsLostAt: Date?
+    private var berBadCount = 0
 
     func step(_ delta: Int) {
-        let list = visibleChannels.filter { !$0.isDRM }
+        let list = sidebarChannels.filter { !$0.isDRM }
         guard !list.isEmpty else { return }
         let i = list.firstIndex { $0.id == playing?.id } ?? (delta > 0 ? -1 : 0)
         let n = ((i + delta) % list.count + list.count) % list.count
         play(list[n])
+    }
+
+    // MARK: last channel and number entry
+
+    /// The channel watched before this one (the remote's "Last" button).
+    @Published private(set) var previousChannel: Channel?
+
+    func playLastChannel() {
+        guard let prev = previousChannel, let fresh = channels.first(where: { $0.id == prev.id }) else { return }
+        play(fresh)
+    }
+
+    /// Digits typed on the keyboard to pick a channel, e.g. "13.1" (shown on screen).
+    @Published private(set) var channelEntry = ""
+    private var entryCommit: DispatchWorkItem?
+
+    /// Type a digit, "." or "-" (both mean the dot). Tunes 1.5 s after the last key, or on Return.
+    func typeChannel(_ c: Character) {
+        if c == "-" || c == "." {
+            if channelEntry.isEmpty || channelEntry.contains(".") { return }
+            channelEntry += "."
+        } else if c.isNumber, channelEntry.count < 6 {
+            channelEntry.append(c)
+        } else { return }
+        entryCommit?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.commitChannelEntry() }
+        entryCommit = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    func cancelChannelEntry() {
+        entryCommit?.cancel()
+        channelEntry = ""
+    }
+
+    func commitChannelEntry() {
+        entryCommit?.cancel()
+        let typed = channelEntry.hasSuffix(".") ? String(channelEntry.dropLast()) : channelEntry
+        channelEntry = ""
+        guard !typed.isEmpty else { return }
+        if let ch = TVModel.match(typed, in: sidebarChannels) {
+            play(ch)
+        } else {
+            showNotice("No channel \(typed)")
+        }
+    }
+
+    /// "13.1" matches exactly; "13" means the first playable 13.x (13.1 if it exists).
+    static func match(_ typed: String, in list: [Channel]) -> Channel? {
+        let playable = list.filter { !$0.isDRM }
+        if let exact = playable.first(where: { $0.vchan == typed }) { return exact }
+        if typed.contains(".") { return nil }
+        let major = playable.filter { $0.vchan.split(separator: ".").first.map(String.init) == typed }
+        return major.first { $0.vchan == typed + ".1" } ?? major.first
+    }
+
+    // MARK: channel banner
+
+    /// Shown over the picture for a few seconds after a channel change (or on "i").
+    @Published private(set) var bannerVisible = false
+    private var bannerHide: DispatchWorkItem?
+
+    func showBanner(for seconds: Double = 4) {
+        guard playing != nil else { return }
+        bannerHide?.cancel()
+        bannerVisible = true
+        let work = DispatchWorkItem { [weak self] in self?.bannerVisible = false }
+        bannerHide = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    func hideBanner() {
+        bannerHide?.cancel()
+        bannerVisible = false
+    }
+
+    // MARK: audio tracks
+
+    func selectAudio(_ t: AudioTrack) {
+        guard let ch = playing, t.id != audioTrackID else { return }
+        if ch.isATSC3 {
+            // One audio track is decoded at a time, so a different one means restarting the stream.
+            pickedTSI[ch.id] = t.id
+            preferredAudioLang = t.role.lowercased() == "main" ? "" : t.lang
+            audioTrackID = t.id
+            play(ch, force: true)
+        } else {
+            player.set("aid", String(t.id))
+            audioTrackID = t.id
+        }
+    }
+
+    /// atsc3play.py's "AUDIO: [...]" line: the service's real tracks and the one it picked.
+    private func parseAnnouncedAudio(_ json: String) {
+        guard let data = json.data(using: .utf8),
+              let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+        audioTracks = items.compactMap { d -> AudioTrack? in
+            guard let tsi = d["tsi"] as? Int else { return nil }
+            let codecs = d["codecs"] as? String ?? ""
+            return AudioTrack(id: tsi, lang: d["lang"] as? String ?? "", role: d["role"] as? String ?? "",
+                              detail: codecs.hasPrefix("ac-4") ? "AC-4" : codecs.uppercased())
+        }
+        audioTrackID = items.first(where: { ($0["selected"] as? Bool) == true }).flatMap { $0["tsi"] as? Int }
+    }
+
+    /// ATSC 1.0: mpv's own track list (JSON), parsed again only when it changes.
+    private func updateMPVAudioTracks(_ snap: [String: String]) {
+        guard let ch = playing, !ch.isATSC3 else { return }
+        let raw: String? = snap["track-list"]
+        if raw != lastTrackListJSON {
+            lastTrackListJSON = raw
+            var list: [AudioTrack] = []
+            if let d = raw?.data(using: .utf8), let items = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] {
+                for t in items where t["type"] as? String == "audio" {
+                    guard let id = t["id"] as? Int else { continue }
+                    var detail = (t["codec"] as? String ?? "").uppercased().replacingOccurrences(of: "_", with: "-")
+                    if let n = t["demux-channel-count"] as? Int {
+                        detail += n == 6 ? " 5.1" : n == 2 ? " stereo" : n == 1 ? " mono" : " \(n) ch"
+                    }
+                    let described = (t["visual-impaired"] as? Bool) == true
+                    list.append(AudioTrack(id: id, lang: t["lang"] as? String ?? "",
+                                           role: described ? "description" : "", detail: detail))
+                }
+            }
+            if list != audioTracks { audioTracks = list }
+        }
+        let aid: Int? = snap["aid"].flatMap { Int($0) }
+        if aid != audioTrackID { audioTrackID = aid }
     }
 
     func toggleFavorite(_ ch: Channel) {
@@ -544,14 +849,35 @@ final class TVModel: ObservableObject {
     // MARK: playback
 
     func play(_ ch: Channel, force: Bool = false) {
-        if ch.isDRM || scanning { return }
+        if scanning {
+            showNotice("Channels can't be watched during a scan.", action: ("Cancel Scan", { [weak self] in self?.cancelScan() }))
+            return
+        }
+        if ch.isDRM { explainDRM(ch); return }
         if !force, playing?.id == ch.id { return }
+        if recordingURL != nil,
+           !confirmStopRecording(force && playing?.id == ch.id ? "Changing the audio track" : "Changing the channel") { return }
+        failure = nil
+        failedChannel = nil
+        noAudioDecoder = false
         stopRecording()
         UserDefaults.standard.set(ch.id, forKey: "lastChannel")
+        if let cur = playing, cur.id != ch.id { previousChannel = cur }
+        if playing?.id != ch.id {
+            audioTracks = []
+            audioTrackID = nil
+        }
+        lastTrackListJSON = nil
         playing = ch
         videoStarted = false
         stats = Stats()
         history = []
+        segmentsLostAt = nil
+        berBadCount = 0
+        cancelChannelEntry()
+        showBanner(for: 6)
+        tap = nil
+        timeshift = nil
         status = "Tuning RF \(ch.rf) (\(TVModel.mhz(ch.rf)) MHz)…"
         player.stop()
         if let job = job {
@@ -573,7 +899,8 @@ final class TVModel: ObservableObject {
         let cmd: String
         if ch.isATSC3 {
             cmd = "cd \(d) && ./hdtvmate tune \(ch.rf) -w - | python3 tools/atsc3play.py --service \(shq(ch.vchan)) --rf \(ch.rf) --play --mux-out /dev/stdout"
-                + (audioLang.isEmpty ? "" : " --lang \(shq(audioLang))")
+                + (preferredAudioLang.isEmpty ? "" : " --lang \(shq(preferredAudioLang))")
+                + (pickedTSI[ch.id].map { " --audio-tsi \($0)" } ?? "")
         } else {
             let map = ch.program.map { "-map 0:p:\($0)" } ?? "-map 0"
             // -g hands a copy of the stream to the guide reader (dropped, never blocking, if it lags)
@@ -582,7 +909,7 @@ final class TVModel: ObservableObject {
         resetLog("$ " + cmd)
         appendLog("[app] streaming to mpv through pipe fd \(fds[0])")
         player.set("deinterlace", ch.isATSC3 ? "no" : "yes")
-        player.set("sub-visibility", captionsOn ? "yes" : "no")
+        player.set("sub-visibility", captionsOn && !ch.isATSC3 ? "yes" : "no")
         player.set("pause", "no")
         timeshift = nil
         job = Job.spawn(cmd, env: env, stdoutFD: fds[1],
@@ -606,39 +933,73 @@ final class TVModel: ObservableObject {
     }
 
     func stop() {
+        if recordingURL != nil, !confirmStopRecording("Stopping playback") { return }
+        failure = nil
+        failedChannel = nil
         userStopped = true
         stopRecording()
         player.stop()
         job?.terminate()
+        tap = nil
         playing = nil
         videoStarted = false
+        timeshift = nil
         status = "Pick a channel"
     }
 
+    /// Quitting: finish the recording file before the pipeline goes, start its MP4
+    /// conversion (it runs on its own and cleans up after itself even once the app has
+    /// quit), then stop the tuner and the player.
     func shutdown() {
-        stopRecording()
+        if let url = recordingURL {
+            tap?.stopRecordingNow()
+            recordingURL = nil
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if size == 0 { try? FileManager.default.removeItem(at: url) }
+            else if recordFormat == "mp4" { convertToMP4(url, hevc: recordingIsHEVC, reencode: recordingIsMPEG2 && convertMPEG2) }
+        }
         job?.terminateNow()
         player.shutdown()
     }
+
+    var isRecording: Bool { recordingURL != nil }
+    var canRecord: Bool { playing != nil && videoStarted && tap != nil }
 
     private func jobExited(_ code: Int32) {
         job = nil
         idleSince = Date()
         if guideRefreshing {
             guideRefreshing = false
+            if code == 0 { lastGuideRefresh = Date() }
             reloadChannels()
         }
         if let q = queued { queued = nil; q(); return }
         if scanning {
             scanning = false
             loadChannels()
+            if scanCancelled {
+                showNotice("Scan cancelled.")
+            } else if scanMessage.hasPrefix("HDTV Mate not found") {
+                showNotice(scanMessage, kind: .error)
+            } else {
+                let n = channels.count
+                showNotice(n == 0 ? "No channels found. Check the antenna and try again."
+                                  : (scanMessage.isEmpty ? "Found \(n) channels." : scanMessage),
+                           kind: n == 0 ? .warning : .success)
+            }
+            scanCancelled = false
             return
         }
-        if playing != nil && !userStopped {
+        if let ch = playing, !userStopped {
             stopRecording()
             player.stop()
             playing = nil
-            status = lastError ?? "The tuner stopped. Check the log for details."
+            videoStarted = false
+            failedChannel = ch
+            // exit 4: the driver noticed the tuner went away (unplugged, or lost power)
+            if code == 4 { lastError = "The HDTV Mate was unplugged. Plug it back in and pick a channel." }
+            failure = lastError ?? "The tuner stopped unexpectedly."
+            status = failure ?? ""
         }
         userStopped = false
     }
@@ -681,7 +1042,7 @@ final class TVModel: ObservableObject {
     private func writeLog(_ line: String) {
         let stamp: String = TVModel.logTimeFormat.string(from: Date())
         if let d = (stamp + " " + line + "\n").data(using: .utf8) {
-            logFile?.write(d)
+            try? logFile?.write(contentsOf: d)       // never throws an exception on a full disk
         }
     }
 
@@ -693,10 +1054,23 @@ final class TVModel: ObservableObject {
             reloadChannels()
             return
         }
+        if line.hasPrefix("AUDIO: ") {
+            parseAnnouncedAudio(String(line.dropFirst(7)))
+            return
+        }
+        if line.hasPrefix("[atsc3] track ") && line.hasSuffix("lost") {
+            segmentsLostAt = Date()
+        }
         if line.contains("not found. Is the stick plugged in") {
-            lastError = "HDTV Mate not found. Plug in the stick and try again."
+            lastError = "The HDTV Mate wasn't found. Plug it in and try again."
         } else if line.contains("cannot open firmware") {
-            lastError = "Tuner firmware is missing."
+            lastError = "The tuner firmware is missing."
+        } else if line.hasPrefix("[atsc3] no AC-4 decoder found") {
+            noAudioDecoder = true
+            showNotice("This channel's sound needs the AC-4 decoder.", kind: .warning,
+                       action: ("Install…", { TVModel.openSettings() }))
+        } else if line.contains("is DRM-protected") || line.contains("moved to") && line.contains("pick the channel again") {
+            lastError = line.replacingOccurrences(of: "[atsc3] ", with: "")
         }
         let ns = line as NSString
         let r = NSRange(location: 0, length: ns.length)
@@ -705,14 +1079,21 @@ final class TVModel: ObservableObject {
         s.t = Int(ns.substring(with: m.range(at: 1))) ?? 0
         s.flags = ns.substring(with: m.range(at: 2))
         s.rf = Double(ns.substring(with: m.range(at: 3)))
-        s.snr = Double(ns.substring(with: m.range(at: 4)))
-        if let b = TVModel.berRe.firstMatch(in: line, range: r) { s.ber = Double(ns.substring(with: b.range(at: 1))) }
+        s.snr = Double(ns.substring(with: m.range(at: 4)).replacingOccurrences(of: " dB", with: ""))
+        if let b = TVModel.berRe.firstMatch(in: line, range: r) {
+            s.ber = Double(ns.substring(with: b.range(at: 1)))
+            berBadCount = (s.ber ?? 0) > 0 ? berBadCount + 1 : 0
+        }
         if let b = TVModel.mbpsRe.firstMatch(in: line, range: r) { s.mbps = Double(ns.substring(with: b.range(at: 1))) }
         if let b = TVModel.teiRe.firstMatch(in: line, range: r) {
             s.tei = Int(ns.substring(with: b.range(at: 1)))
             s.ccErr = Int(ns.substring(with: b.range(at: 2)))
         }
+        let wasWeak = weakSignal
         stats = s
+        if weakSignal != wasWeak, videoStarted {
+            appendLog("[app] weak-signal warning \(weakSignal ? "on" : "off") (SNR \(s.snr.map { String($0) } ?? "?"), BER \(s.ber.map { String($0) } ?? "-"), locked \(s.locked))")
+        }
         history.append(StatPoint(time: Date(), rf: s.rf ?? 0, snr: s.snr ?? 0, mbps: s.mbps ?? 0))
         if history.count > 300 { history.removeFirst(history.count - 300) }
         if let ch = playing {
@@ -722,8 +1103,17 @@ final class TVModel: ObservableObject {
 
     // MARK: scan
 
+    func cancelScan() {
+        guard scanning else { return }
+        scanCancelled = true
+        job?.terminate()
+    }
+
     func scan(_ first: Int, _ last: Int) {
         guard !scanning else { return }
+        if recordingURL != nil, !confirmStopRecording("Scanning for channels") { return }
+        failure = nil
+        failedChannel = nil
         let begin = { [weak self] in
             guard let self = self else { return }
             self.scanning = true
@@ -814,10 +1204,14 @@ final class TVModel: ObservableObject {
     func toggleRecord() {
         if recordingURL != nil { stopRecording(); return }
         guard playing != nil else { return }
+        guard canRecord else {
+            showNotice("Recording can start once the picture is up.")
+            return
+        }
         let (dir, fellBack) = recordingFolder()
         if fellBack {
             showNotice(recordPlace == .tunerCard ? "No SD card in the HDTV Mate. Recording to Movies instead."
-                                                 : "Recording folder not found. Recording to Movies instead.")
+                                                 : "Recording folder not found. Recording to Movies instead.", kind: .warning)
         }
         guard startRecording(in: dir, suffix: "") else { return }
         recordingStart = Date()
@@ -833,7 +1227,7 @@ final class TVModel: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
-            showNotice("Can't write to \(dir.lastPathComponent): \(error.localizedDescription)")
+            showNotice("Can't write to \(dir.lastPathComponent): \(error.localizedDescription)", kind: .error)
             return false
         }
         let df = DateFormatter()
@@ -849,7 +1243,7 @@ final class TVModel: ObservableObject {
         do {
             try tap.startRecording(to: url.path)
         } catch {
-            showNotice("Can't record to \(dir.lastPathComponent): \(error.localizedDescription)")
+            showNotice("Can't record to \(dir.lastPathComponent): \(error.localizedDescription)", kind: .error)
             return false
         }
         appendLog("[app] recording to \(url.path)")
@@ -857,12 +1251,18 @@ final class TVModel: ObservableObject {
         recordingIsHEVC = ch.isATSC3
         recordingIsMPEG2 = !ch.isATSC3 && player.infoSnapshot()["video-format"] == "mpeg2video"
         recordingPartStart = Date()
+        lastRecordedSize = 0
+        lastGrowth = Date()
         return true
     }
 
     func stopRecording() {
         guard let url = recordingURL else { return }
         finishPart(url)
+        endRecordingState()
+    }
+
+    private func endRecordingState() {
         recordTimer?.invalidate()
         recordTimer = nil
         recordingURL = nil
@@ -871,7 +1271,9 @@ final class TVModel: ObservableObject {
     }
 
     /// Close the current file and, for MP4, convert it once everything is on disk.
-    private func finishPart(_ url: URL) {
+    /// `convert: false` keeps it as .ts (a part closed because its card was pulled or full:
+    /// converting there would fail or keep the card busy).
+    private func finishPart(_ url: URL, convert: Bool = true) {
         let hevc = recordingIsHEVC
         let reencode = recordingIsMPEG2 && convertMPEG2
         let format = recordFormat
@@ -884,7 +1286,13 @@ final class TVModel: ObservableObject {
                 try? FileManager.default.removeItem(at: url)
                 return
             }
-            if format == "mp4" { self.convertToMP4(url, hevc: hevc, reencode: reencode) }
+            if format == "mp4" && convert {
+                self.convertToMP4(url, hevc: hevc, reencode: reencode)
+            } else {
+                self.recordingsChanged += 1
+                self.showNotice("Recording saved: \(url.lastPathComponent)", kind: .success,
+                                action: ("Show in Finder", { NSWorkspace.shared.activateFileViewerSelecting([url]) }))
+            }
         }
         if let tap = tap { tap.stopRecording(done: after) } else { after() }
     }
@@ -892,7 +1300,9 @@ final class TVModel: ObservableObject {
     /// Turn the .ts into an .mp4 next to it, then delete the .ts. The video is copied as is,
     /// except MPEG-2 (when `reencode`), which becomes H.264 from the Mac's hardware encoder:
     /// deinterlaced (1080i -> 1080p at the same frame rate), captions carried over, audio copied.
-    /// If the hardware encoder isn't available it falls back to a plain copy.
+    /// If the hardware encoder isn't available it falls back to a plain copy. The shell
+    /// command renames and deletes by itself, so a conversion still running when the app
+    /// quits finishes cleanly.
     private func convertToMP4(_ ts: URL, hevc: Bool, reencode: Bool = false) {
         let mp4 = ts.deletingPathExtension().appendingPathExtension("mp4")
         let part = ts.deletingPathExtension().appendingPathExtension("converting.mp4")
@@ -900,7 +1310,8 @@ final class TVModel: ObservableObject {
         let copy = "\(input) -map 0:v? -map 0:a? -c copy" + (hevc ? " -tag:v hvc1" : "") + " -f mp4 \(shq(part.path))"
         let h264 = "\(input) -map 0:v:0 -map 0:a? -vf bwdif=mode=send_frame:deint=interlaced -c:v h264_videotoolbox"
             + " -profile:v high -b:v 8M -maxrate 12M -bufsize 16M -c:a copy -f mp4 \(shq(part.path))"
-        let cmd = (reencode ? "{ \(h264) || \(copy); }" : copy) + " && mv -f \(shq(part.path)) \(shq(mp4.path))"
+        let cmd = (reencode ? "{ \(h264) || \(copy); }" : copy)
+            + " && mv -f \(shq(part.path)) \(shq(mp4.path)) && rm -f \(shq(ts.path)) || { rm -f \(shq(part.path)); exit 1; }"
         if reencode { showNotice("Converting the recording so it plays in QuickTime…") }
         convertingCount += 1
         var errors: [String] = []
@@ -909,63 +1320,77 @@ final class TVModel: ObservableObject {
                                 onExit: { [weak self] status in
                                     guard let self = self else { return }
                                     self.convertingCount -= 1
+                                    self.recordingsChanged += 1
                                     if status == 0, FileManager.default.fileExists(atPath: mp4.path) {
-                                        try? FileManager.default.removeItem(at: ts)
                                         if self.lastRecording == ts { self.lastRecording = mp4 }
-                                        self.showNotice("Recording saved: \(mp4.lastPathComponent)")
+                                        self.showNotice("Recording saved: \(mp4.lastPathComponent)", kind: .success,
+                                                        action: ("Show in Finder", { NSWorkspace.shared.activateFileViewerSelecting([mp4]) }))
                                     } else {
-                                        try? FileManager.default.removeItem(at: part)
                                         self.appendLog("[app] MP4 conversion failed: " + errors.suffix(3).joined(separator: " | "))
-                                        self.showNotice("Couldn't convert to MP4, so the recording was kept as .ts.")
+                                        self.showNotice("Couldn't convert to MP4, so the recording was kept as .ts.", kind: .warning)
                                     }
                                 })
         if started == nil {
             convertingCount -= 1
-            showNotice("Couldn't convert to MP4, so the recording was kept as .ts.")
+            showNotice("Couldn't convert to MP4, so the recording was kept as .ts.", kind: .warning)
         }
     }
 
     /// Keep recording in the Movies folder when the SD card disappears or fills up.
     private func continueInMovies(_ why: String) {
         guard let current = recordingURL else { return }
-        finishPart(current)
+        finishPart(current, convert: false)
         if startRecording(in: TVModel.moviesFolder, suffix: " (continued)") {
-            showNotice(why + " Recording continues in Movies.")
+            showNotice(why + " Recording continues in Movies.", kind: .warning)
+            checkRecordingSpace()
+        } else {
+            endRecordingState()
+            showNotice(why + " The recording stopped.", kind: .error)
         }
-        checkRecordingSpace()
     }
 
     private func checkRecordingSpace() {
         guard let url = recordingURL else { recordSpace = nil; return }
         let dir = url.deletingLastPathComponent()
-        guard let free = TunerCard.freeBytes(at: dir) else { recordSpace = nil; return }
         let (size, failure) = tap?.status ?? (0, "the stream stopped")
-        let secs = Date().timeIntervalSince(recordingPartStart ?? Date())
         let onSDOrDrive = !dir.path.hasPrefix(TVModel.moviesFolder.path)
         if let failure = failure {
             if onSDOrDrive {
                 continueInMovies("Can't write to \(dir.lastPathComponent) (\(failure)).")
             } else {
                 stopRecording()
-                showNotice("Recording stopped: \(failure).")
+                showNotice("Recording stopped: \(failure).", kind: .error)
             }
             return
         }
+        let secs = Date().timeIntervalSince(recordingPartStart ?? Date())
         if size == 0 && secs > 10 {
             stopRecording()
-            showNotice("Recording stopped: no video was received.")
+            showNotice("Recording stopped: no video was received.", kind: .error)
             return
         }
+        // The file should grow every few seconds; if it doesn't, the stream has stalled.
+        if size > lastRecordedSize { lastRecordedSize = size; lastGrowth = Date() }
+        else if Date().timeIntervalSince(lastGrowth) > 20 {
+            stopRecording()
+            showNotice("Recording stopped: the stream stopped arriving.", kind: .error)
+            return
+        }
+        guard let free = TunerCard.freeBytes(at: dir) else { recordSpace = nil; return }
         let rate: Double? = secs > 8 && size > 0 ? Double(size) / secs : nil
         let onCard = tunerCardURL.map { url.path.hasPrefix($0.path + "/") } ?? false
         recordSpace = RecordSpace(place: onCard ? "SD card" : dir.lastPathComponent, freeBytes: free,
                                   secondsLeft: rate.map { Double(free) / $0 })
-        let moviesPath = TVModel.moviesFolder.path
-        if free < 300_000_000 && !dir.path.hasPrefix(moviesPath) {
-            continueInMovies(onCard ? "The SD card is full." : "The recording drive is full.")
-        } else if let left = recordSpace?.secondsLeft, left < 600, !warnedLowSpace, !dir.path.hasPrefix(moviesPath) {
+        if free < 300_000_000 {
+            if onSDOrDrive {
+                continueInMovies(onCard ? "The SD card is full." : "The recording drive is full.")
+            } else {
+                stopRecording()
+                showNotice("Recording stopped: the Mac's disk is almost full.", kind: .error)
+            }
+        } else if let left = recordSpace?.secondsLeft, left < 600, !warnedLowSpace {
             warnedLowSpace = true
-            showNotice("\(onCard ? "SD card" : "Drive") almost full: about \(Int(left / 60)) min of recording left.")
+            showNotice("\(onCard ? "SD card" : "Disk") almost full: about \(Int(left / 60)) min of recording left.", kind: .warning)
         }
     }
 

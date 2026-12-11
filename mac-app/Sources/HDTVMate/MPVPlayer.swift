@@ -10,7 +10,9 @@ final class MPVPlayer {
     private(set) var view: MPVGLView!
     private let eventQueue = DispatchQueue(label: "hdtvmate.mpv.events")
     var onPlaybackStart: (() -> Void)?
-    var onEndFile: (() -> Void)?
+    /// mpv stopped playing the stream: true for an error or the end of the data,
+    /// false when it was stopped or replaced on purpose.
+    var onEndFile: ((Bool) -> Void)?
     var onLog: ((String) -> Void)?
 
     /// Playback details shown in the side panel. mpv pushes changes on its event
@@ -20,7 +22,7 @@ final class MPVPlayer {
         "estimated-vf-fps", "container-fps", "video-format", "hwdec-current",
         "frame-drop-count", "decoder-frame-drop-count",
         "audio-codec-name", "audio-params/channel-count", "audio-params/samplerate",
-        "time-pos", "pause",
+        "time-pos", "pause", "track-list", "aid",
     ]
     /// Observed as a node; its seekable range is stored as "buffer-start" / "buffer-end".
     private static let cacheStateID: UInt64 = 1000
@@ -126,12 +128,14 @@ final class MPVPlayer {
                 emitLog("[mpv] playback started")
                 DispatchQueue.main.async { [weak self] in self?.onPlaybackStart?() }
             case MPV_EVENT_END_FILE:
+                var unexpected = false
                 if let raw = ev.pointee.data {
                     let e = raw.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                     let err = e.error < 0 ? String(cString: mpv_error_string(e.error)) : "none"
                     emitLog("[mpv] stream ended (reason \(e.reason.rawValue), error: \(err))")
+                    unexpected = e.reason == MPV_END_FILE_REASON_EOF || e.reason == MPV_END_FILE_REASON_ERROR
                 }
-                DispatchQueue.main.async { [weak self] in self?.onEndFile?() }
+                DispatchQueue.main.async { [weak self] in self?.onEndFile?(unexpected) }
             default:
                 break
             }
@@ -166,7 +170,13 @@ final class MPVPlayer {
     /// keeps reading (the tuner never backs up) while paused. 0 turns it off. Takes
     /// effect on the next channel load.
     func configureTimeshift(minutes: Int, dir: String) {
-        guard minutes > 0 else { set("cache", "no"); return }
+        guard minutes > 0 else {
+            for (k, v) in [("cache", "no"), ("cache-on-disk", "no"), ("demuxer-seekable-cache", "auto"),
+                           ("demuxer-max-back-bytes", "50MiB"), ("demuxer-max-bytes", "150MiB")] {
+                set(k, v)
+            }
+            return
+        }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let bytes: Int = minutes * 60 * 2_500_000       // ~20 Mbps, a full ATSC 1.0 channel at its busiest
         for (k, v) in [("cache", "yes"), ("cache-on-disk", "yes"), ("demuxer-cache-dir", dir),
@@ -203,8 +213,12 @@ final class MPVPlayer {
         free(cstr)
     }
 
+    /// Tear down in the order mpv requires: render context first, then stop event
+    /// delivery and let the event queue finish, then destroy the core.
     func shutdown() {
         view?.destroyRender()
+        mpv_set_wakeup_callback(mpv, nil, nil)
+        eventQueue.sync {}
         mpv_terminate_destroy(mpv)
     }
 }
@@ -256,6 +270,10 @@ final class MPVLayer: CAOpenGLLayer {
     private var cglContext: CGLContextObj?
     private let queue = DispatchQueue(label: "hdtvmate.mpv.gl")
     private let state = NSLock()
+    /// mpv forbids concurrent render calls. Frames are drawn on `queue`, but Core Animation
+    /// also draws on the main thread during resizes and full-screen animations, so every
+    /// display() (and the teardown) takes this lock, as IINA does.
+    private let renderLock = NSRecursiveLock()
     private var forceDraw = true
     private var pending = false            // a display() is already queued
     var renderStatus = "render context not created"
@@ -347,6 +365,12 @@ final class MPVLayer: CAOpenGLLayer {
         }
     }
 
+    override func display() {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        super.display()
+    }
+
     override func canDraw(inCGLContext ctx: CGLContextObj, pixelFormat pf: CGLPixelFormatObj,
                           forLayerTime t: CFTimeInterval, displayTime ts: UnsafePointer<CVTimeStamp>?) -> Bool {
         state.lock()
@@ -389,6 +413,8 @@ final class MPVLayer: CAOpenGLLayer {
 
     func destroyRender() {
         queue.sync {
+            renderLock.lock()
+            defer { renderLock.unlock() }
             guard let rc = renderCtx else { return }
             if let c = cglContext { CGLLockContext(c); CGLSetCurrentContext(c) }
             mpv_render_context_set_update_callback(rc, nil, nil)

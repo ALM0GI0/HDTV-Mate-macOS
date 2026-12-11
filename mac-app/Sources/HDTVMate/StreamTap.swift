@@ -5,8 +5,11 @@ import Darwin
 /// the player, and while recording, also to a file. This replaces mpv's
 /// stream-record, which fails in the bundled libmpv ("Writing header failed").
 ///
-/// File writes run on their own queue, so a slow or removed SD card can never
-/// stall the picture; if the backlog grows too large the recording is marked failed.
+/// The pipeline is always read at full speed, whatever the player or the file do:
+/// the recording copy is queued first, then the player copy, each on its own queue.
+/// So a slow or removed SD card can't stall the picture, and a player that stops
+/// reading (paused with a full pause buffer) can't stall the recording; if either
+/// backlog grows too large, that side drops data (the recording is marked failed).
 final class StreamTap {
     /// Read end for the player (hand it to mpv as fdclose://<fd>).
     let playerFD: Int32
@@ -15,12 +18,17 @@ final class StreamTap {
     private let toPlayer: Int32
     private let lock = NSLock()
     private let fileQueue = DispatchQueue(label: "hdtvmate.record.write")
+    private let playerQueue = DispatchQueue(label: "hdtvmate.player.write", qos: .userInteractive)
     private var file: Int32 = -1
     private var aligned = false
     private var written: Int64 = 0
     private var backlog: Int = 0
+    private var playerBacklog: Int = 0
+    private var playerGone = false
     private var failure: String?
+    private var droppedForPlayer: Int64 = 0
     private static let maxBacklog = 64 << 20
+    private static let maxPlayerBacklog = 48 << 20
 
     /// Takes ownership of `input` (the pipeline's read end). Nil if a pipe can't be made.
     init?(input: Int32) {
@@ -41,29 +49,61 @@ final class StreamTap {
     private func pump() {
         let size = 1 << 18
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
-        defer { buf.deallocate(); close(input); close(toPlayer) }
-        var playerGone = false
+        defer {
+            buf.deallocate()
+            close(input)
+            // close the player's pipe once everything queued for it has been written
+            playerQueue.async { [toPlayer] in close(toPlayer) }
+        }
         while true {
             let n = read(input, buf, size)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }
-            if !playerGone {
-                var off = 0
-                while off < n {
-                    let w = write(toPlayer, buf + off, n - off)
-                    if w < 0 && errno == EINTR { continue }
-                    if w <= 0 { playerGone = true; break }
-                    off += w
-                }
-            }
             record(buf, n)
-            if playerGone && !isRecording { break }
+            feedPlayer(buf, n)
+            if isPlayerGone && !isRecording { break }
         }
     }
 
     private var isRecording: Bool {
         lock.lock(); defer { lock.unlock() }
         return file >= 0
+    }
+
+    private var isPlayerGone: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return playerGone
+    }
+
+    /// Queue `n` bytes for the player. If the player has stopped reading for a long time
+    /// (paused with a full buffer), drop them rather than hold up the recording.
+    private func feedPlayer(_ buf: UnsafeMutablePointer<UInt8>, _ n: Int) {
+        lock.lock()
+        if playerGone || playerBacklog + n > StreamTap.maxPlayerBacklog {
+            if !playerGone { droppedForPlayer += Int64(n) }
+            lock.unlock()
+            return
+        }
+        playerBacklog += n
+        lock.unlock()
+        let data = Data(bytes: buf, count: n)
+        playerQueue.async { [weak self, toPlayer] in
+            var gone = false
+            data.withUnsafeBytes { raw in
+                var off = 0
+                while off < raw.count {
+                    let w = Darwin.write(toPlayer, raw.baseAddress! + off, raw.count - off)
+                    if w < 0 && errno == EINTR { continue }
+                    if w <= 0 { gone = true; break }
+                    off += w
+                }
+            }
+            guard let self = self else { return }
+            self.lock.lock()
+            self.playerBacklog -= data.count
+            if gone { self.playerGone = true }
+            self.lock.unlock()
+        }
     }
 
     /// Queue `n` bytes for the recording file, starting at a TS packet boundary.
@@ -147,9 +187,26 @@ final class StreamTap {
         }
     }
 
+    /// Stop writing and wait until the file is complete (used when the app quits).
+    func stopRecordingNow() {
+        lock.lock()
+        let fd = file
+        file = -1
+        lock.unlock()
+        fileQueue.sync {
+            if fd >= 0 { fsync(fd); close(fd) }
+        }
+    }
+
     /// Bytes written to the current recording, and why it failed if it did.
     var status: (bytes: Int64, failure: String?) {
         lock.lock(); defer { lock.unlock() }
         return (written, failure)
+    }
+
+    /// Bytes the player didn't take (it stopped reading), for the log.
+    var playerDropped: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return droppedForPlayer
     }
 }
