@@ -174,10 +174,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default:
             break
         }
-        guard tv.playing != nil, !controlFocused, !event.modifierFlags.contains(.shift) else { return false }
-        switch event.keyCode {
-        case 49:                                                      // Space
+        guard tv.playing != nil, !event.modifierFlags.contains(.shift) else { return false }
+        // Space always plays/pauses (also in full screen, where a clicked control in the
+        // floating bar would otherwise keep the key); arrows yield to a focused slider.
+        if event.keyCode == 49 {
             if !event.isARepeat { tv.togglePause() }
+            return true
+        }
+        guard !controlFocused else { return false }
+        switch event.keyCode {
         case 123: tv.skip(-10)                                        // ←
         case 124: tv.skip(30)                                         // →
         case 34: tv.showBanner()                                      // i

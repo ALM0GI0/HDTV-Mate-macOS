@@ -118,7 +118,7 @@ enum UITestHook {
             NSApp.activate(ignoringOtherApps: true)
             TVModel.openSettings()
         case "fullscreen":
-            mainWindow?.toggleFullScreen(nil)
+            TVModel.shared.toggleFullScreen()
         case "quit":
             NSApp.terminate(nil)
         default:

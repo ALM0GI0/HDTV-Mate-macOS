@@ -89,7 +89,10 @@ struct ContentView: View {
             tv.sheet = nil
         }
         .onChange(of: tv.transport.paused) { _ in if theater { pokeControls() } }
-        .onAppear { tv.resumeIfNeeded() }
+        .onAppear {
+            tv.toggleFullScreen = { toggleTheater() }
+            tv.resumeIfNeeded()
+        }
     }
 
     private var subtitle: String {

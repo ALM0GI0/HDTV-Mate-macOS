@@ -763,6 +763,8 @@ final class TVModel: ObservableObject {
 
     /// Shown over the picture for a few seconds after a channel change (or on "i").
     @Published private(set) var bannerVisible = false
+    /// The same full screen ("theater") toggle as double-clicking the picture; set by the main window.
+    var toggleFullScreen: () -> Void = {}
     private var bannerHide: DispatchWorkItem?
 
     func showBanner(for seconds: Double = 4) {

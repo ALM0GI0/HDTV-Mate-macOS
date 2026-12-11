@@ -16,7 +16,7 @@ struct ControlBar: View {
                 if tv.timeshiftMinutes > 0 {
                     TransportButtons(live: tv.live)
                 }
-                RightControls()
+                RightControls(fullScreen: floating)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .layoutPriority(2)
             }
@@ -144,6 +144,7 @@ struct TransportButtons: View {
 /// Record, audio & captions, volume, stop. Drops the volume slider when space is short.
 struct RightControls: View {
     @EnvironmentObject var tv: TVModel
+    var fullScreen = false
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -166,6 +167,11 @@ struct RightControls: View {
             Button { tv.stop() } label: { Label("Stop", systemImage: "stop.fill") }
                 .help("Stop (⌘.)")
                 .disabled(tv.playing == nil)
+            Button { tv.toggleFullScreen() } label: {
+                Label(fullScreen ? "Exit Full Screen" : "Full Screen",
+                      systemImage: fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+            .help(fullScreen ? "Exit full screen (Esc or ⌃⌘F)" : "Full screen (⌃⌘F, or double-click the picture)")
         }
         .labelStyle(.iconOnly)
         .imageScale(.large)
