@@ -8,3 +8,7 @@ mac-app/dist/
 # Python
 __pycache__/
 *.pyc
+
+# local logs and scratch copies
+*.log
+mac-app/backup-original-sources/
