@@ -48,8 +48,12 @@ def load_channels():
 
 
 def save_channels(ch):
-    with open(CHFILE, "w") as f:
+    # write a temp file and rename it over channels.json, so a kill mid-write
+    # never leaves a truncated list (guide.py saves the same way)
+    tmp = CHFILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(ch, f, indent=1)
+    os.replace(tmp, CHFILE)
 
 
 def sort_key(c):

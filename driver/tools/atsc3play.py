@@ -33,6 +33,33 @@ EARLY_KEEP = 3                 # media objects per track held while waiting for 
 # frame fails with "channel element 0.1 is not allocated"). Relabelling it as plain 5.1
 # (same six speakers) gives standard AAC channel configuration 6.
 AUDIO_FILTER = "aresample=48000:async=1:min_hard_comp=0.01,aformat=channel_layouts=5.1|stereo|mono"
+SINK_QUEUE = 30                # segments buffered per output before the oldest are dropped (live input)
+GATE_TIMEOUT = 12              # s after the track list to wait for every track's first segment
+STALE_PARTIAL = 10             # s without data before a partial object is dropped
+# DASH codecs -> ffmpeg decoder name (for anything other than AC-4)
+DECODERS = {"ac-3": "ac3", "ec-3": "eac3", "mp4a": "aac"}
+# ISO 639-1 <-> 639-2 (B and T forms) for --lang; the MPD may use either
+LANG3 = {"en": ("eng",), "es": ("spa",), "fr": ("fra", "fre"), "de": ("deu", "ger"), "it": ("ita",),
+         "pt": ("por",), "zh": ("zho", "chi"), "ko": ("kor",), "ja": ("jpn",), "vi": ("vie",),
+         "ru": ("rus",), "ar": ("ara",), "hi": ("hin",), "tl": ("tgl",), "pl": ("pol",),
+         "nl": ("nld", "dut"), "el": ("ell", "gre"), "ht": ("hat",), "he": ("heb",), "uk": ("ukr",),
+         "fa": ("fas", "per"), "hy": ("hye", "arm"), "km": ("khm",), "th": ("tha",), "so": ("som",)}
+
+
+def lang_keys(code):
+    """All spellings of a language code: "en", "eng", "en-US" -> {"en", "eng"}."""
+    c = (code or "").strip().lower().replace("_", "-").split("-")[0]
+    if not c:
+        return set()
+    keys = {c}
+    for two, threes in LANG3.items():
+        if c == two or c in threes:
+            keys |= {two, *threes}
+    return keys
+
+
+def lang_match(a, b):
+    return bool(lang_keys(a) & lang_keys(b))
 
 
 def audio_codec_args():
@@ -73,12 +100,17 @@ def pcap_packets(f):
             if d[12:14] != b"\x08\x00":
                 continue
             d = d[14:]
-        if not d or d[0] >> 4 != 4 or d[9] != 17:
+        if len(d) < 20 or d[0] >> 4 != 4 or d[9] != 17:
             continue
         ihl = (d[0] & 15) * 4
+        if ihl < 20 or len(d) < ihl + 8:
+            continue
         ip = "%d.%d.%d.%d" % tuple(d[16:20])
         port = (d[ihl + 2] << 8) | d[ihl + 3]
-        yield ip, port, d[ihl + 8:]
+        ulen = (d[ihl + 4] << 8) | d[ihl + 5]
+        if ulen < 8:
+            continue
+        yield ip, port, d[ihl + 8:ihl + ulen]       # slicing also bounds it by the data present
 
 
 # ------------------------------------------------------------------ ALC / LCT
@@ -88,13 +120,19 @@ def parse_lct(p):
     C = (p[0] >> 2) & 3
     S, O, H = (p[1] >> 7) & 1, (p[1] >> 5) & 3, (p[1] >> 4) & 1
     hdr_len, cp = p[2] * 4, p[3]
+    if hdr_len + 4 > len(p):
+        return None
     off = 4 + 4 * (C + 1)
     tl, ol = 4 * S + 2 * H, 4 * O + 2 * H
+    if off + tl + ol > hdr_len:
+        return None
     tsi = int.from_bytes(p[off:off + tl], "big"); off += tl
     toi = int.from_bytes(p[off:off + ol], "big"); off += ol
     length = None
     while off < hdr_len:
         het = p[off]
+        if het < 128 and off + 1 >= len(p):
+            return None
         if het < 128:
             hel = p[off + 1] * 4
             if het == 64:    # EXT_FTI
@@ -106,36 +144,84 @@ def parse_lct(p):
             if het == 194:   # EXT_TOL24
                 length = int.from_bytes(p[off + 1:off + 4], "big")
             off += 4
-    if hdr_len + 4 > len(p):
-        return None
     start = struct.unpack(">I", p[hdr_len:hdr_len + 4])[0]
     return tsi, toi, cp, length, start, p[hdr_len + 4:]
 
 
 class Objects:
-    """Reassemble ROUTE objects keyed by (session, tsi, toi)."""
+    """Reassemble ROUTE objects keyed by (tsi, toi).
+
+    An object is complete only when the byte ranges received cover all of
+    [0, length): duplicate or overlapping chunks don't count twice. The length is
+    the first transport-object length seen for the object; a later, different one
+    (a damaged packet) is ignored."""
     def __init__(self):
         self.o = {}
+        self.tol_warned = 0
 
     def feed(self, key, length, start, data):
         ob = self.o.get(key)
         if ob is None:
-            if len(self.o) > 400:            # drop stale partials
+            if len(self.o) > 400:            # backstop; evict() normally keeps it small
                 for k in list(self.o)[:100]:
                     del self.o[k]
-            ob = self.o[key] = {"len": None, "chunks": {}, "got": 0}
+            ob = self.o[key] = {"len": None, "chunks": {}, "iv": [], "t": 0.0}
+        ob["t"] = time.time()
         if length is not None:
-            ob["len"] = length
-        if start not in ob["chunks"]:
-            ob["chunks"][start] = data
-            ob["got"] += len(data)
-        if ob["len"] is not None and ob["got"] >= ob["len"]:
-            buf = bytearray(ob["len"])
-            for s, c in ob["chunks"].items():
-                buf[s:s + len(c)] = c[:max(0, ob["len"] - s)]
+            if ob["len"] is None:
+                ob["len"] = length
+            elif length != ob["len"] and not ob.get("warned"):
+                ob["warned"] = True
+                self.tol_warned += 1
+                if self.tol_warned <= 5 or self.tol_warned % 100 == 0:
+                    log("object tsi %d toi %d: length %d differs from %d; keeping the first (%d so far)"
+                        % (key[0], key[1], length, ob["len"], self.tol_warned))
+        if data:
+            old = ob["chunks"].get(start)
+            if old is None or len(data) > len(old):
+                ob["chunks"][start] = data
+                ob["iv"] = _add_range(ob["iv"], start, start + len(data))
+        L = ob["len"]
+        if L is not None and ob["iv"] and ob["iv"][0][0] <= 0 and ob["iv"][0][1] >= L:
+            buf = bytearray(L)
+            for s, c in sorted(ob["chunks"].items()):
+                if s < L:
+                    buf[s:s + len(c)] = c[:L - s]
             del self.o[key]
             return bytes(buf)
+        if L == 0:
+            del self.o[key]
+            return b""
         return None
+
+    def evict(self, now, tracks):
+        """Drop partials that can no longer be used: their segment number is at or
+        before what the track already delivered, or nothing arrived for a while."""
+        for key in list(self.o):
+            tsi, toi = key
+            t = tracks.get(tsi)
+            if now - self.o[key]["t"] > STALE_PARTIAL or \
+                    (t is not None and t.started and not t.is_init(toi) and toi <= t.last):
+                del self.o[key]
+
+
+def _add_range(iv, s, e):
+    """Merge [s, e) into a sorted list of disjoint [start, end) ranges."""
+    out, placed = [], False
+    for a, b in iv:
+        if b < s:
+            out.append((a, b))
+        elif e < a:
+            if not placed:
+                out.append((s, e))
+                placed = True
+            out.append((a, b))
+        else:
+            s, e = min(a, s), max(b, e)
+    if not placed:
+        out.append((s, e))
+    out.sort()
+    return out
 
 
 # ------------------------------------------------------------------ signalling
@@ -230,7 +316,10 @@ def build_tracks(parts):
             }
     tracks = {}
     for ls in re.finditer(r"<LS\b(.*?)</LS>", stsid, re.S):
-        tsi = int(attr(ls.group(0), "tsi"))
+        tsi = attr(ls.group(0), "tsi")
+        if not tsi or not tsi.isdigit():
+            continue
+        tsi = int(tsi)
         mi = re.search(r"<MediaInfo\b[^>]*>", ls.group(0))
         rep = attr(mi.group(0), "repId") if mi else None
         ctype = attr(mi.group(0), "contentType") if mi else None
@@ -243,11 +332,17 @@ def build_tracks(parts):
 
 # ------------------------------------------------------------------ outputs
 class Sink:
-    """Writes init + media segments in order to a file or FIFO (in a thread)."""
-    def __init__(self, path, name):
-        self.path, self.name = path, name
-        self.q = queue.Queue()
+    """Writes init + media segments in order to a file or FIFO (in a thread).
+
+    With live input (`drop`), the queue is bounded: if the reader stops reading, the
+    oldest segments are dropped instead of growing without limit. A write error sets
+    `failed`, which the main loop checks."""
+    def __init__(self, path, name, drop=False):
+        self.path, self.name, self.drop = path, name, drop
+        self.q = queue.Queue(SINK_QUEUE) if drop else queue.Queue()
         self.started = False
+        self.failed = None
+        self.dropped = 0
         self.t = threading.Thread(target=self.run, daemon=True)
         self.t.start()
 
@@ -260,33 +355,71 @@ class Sink:
                         return
                     f.write(b)
                     f.flush()
-        except (BrokenPipeError, OSError):
-            pass
+        except OSError as e:                # BrokenPipeError included
+            self.failed = e
+
+    def _put(self, b):
+        while True:
+            try:
+                self.q.put_nowait(b)
+                return
+            except queue.Full:
+                try:
+                    self.q.get_nowait()
+                except queue.Empty:
+                    continue
+                self.dropped += 1
+                if self.dropped == 1:
+                    log("%s output isn't being read: dropping the oldest segments" % self.name)
 
     def put(self, b):
-        self.q.put(b)
+        if self.failed is not None:
+            return
+        if not self.drop:
+            self.q.put(b)
+            return
+        if self.dropped and not self.q.full():
+            log("%s output is being read again (%d segment(s) dropped)" % (self.name, self.dropped))
+            self.dropped = 0
+        self._put(b)
 
     def close(self):
-        self.q.put(None)
+        if self.drop:
+            self._put(None)
+        else:
+            self.q.put(None)
 
 
 class StartGate:
     """All tracks begin at the same DASH segment number so audio and video line up."""
     def __init__(self):
         self.tracks, self.first, self.start = [], {}, None
+        self.created = time.time()
 
     def seen(self, track, toi):
         if self.start is None:
             self.first.setdefault(track, toi)
             if len(self.first) == len(self.tracks):
-                self.start = max(self.first.values())
-                log("starting all tracks at segment %d" % self.start)
-                # the other tracks already hold this segment: send it now rather
-                # than when their next segment arrives (~2 s later)
-                for t in self.tracks:
-                    if t is not track:
-                        t.drain()
+                self.open()
         return self.start
+
+    def open(self):
+        self.start = max(self.first.values())
+        log("starting all tracks at segment %d" % self.start)
+        # the tracks already hold this segment: send it now rather than when
+        # their next segment arrives (~2 s later)
+        for t in self.tracks:
+            t.drain()
+
+    def missing(self):
+        return [t for t in self.tracks if t not in self.first]
+
+    def drop_missing(self):
+        """Go on with the tracks that have delivered a segment."""
+        gone = self.missing()
+        self.tracks = [t for t in self.tracks if t in self.first]
+        self.open()
+        return gone
 
 
 class Track:
@@ -310,8 +443,15 @@ class Track:
             if self.init is None:
                 self.init = data
             return
-        if self.init is None or toi <= self.last:
+        if self.init is None:
             return
+        if toi <= self.last:
+            if not (self.started and toi < self.last - 30):
+                return                              # old or repeated segment
+            # far behind: the station restarted its segment numbering
+            log("track %s: segment numbering restarted (%d after %d)" % (self.info.get("type"), toi, self.last))
+            self.pending.clear()
+            self.last = toi - 1
         self.pending[toi] = data
         if self.gate is not None and self.gate.seen(self, toi) is None:
             return                              # hold until every track has a segment
@@ -348,6 +488,13 @@ class Track:
                     log("first %s segment delivered (%d bytes)" % (self.info.get("type"), len(data)))
             else:
                 break
+
+
+def announce_audio(tr, auds, chosen):
+    """One machine-readable line for the app: the service's real audio tracks."""
+    items = [{"tsi": k, "lang": tr[k].get("lang") or "", "role": tr[k].get("role") or "",
+              "codecs": tr[k].get("codecs") or "", "selected": k == chosen} for k in auds]
+    print("AUDIO: " + json.dumps(items), file=sys.stderr, flush=True)
 
 
 # ------------------------------------------------------------------ SLS address cache
@@ -392,12 +539,130 @@ def save_cached(key, service):
 
 
 # ------------------------------------------------------------------ main
+def audio_decoder_ok(codecs):
+    """Can the player's ffmpeg decode this (non-AC-4) DASH audio codec?"""
+    base = (codecs or "").split(".")[0].lower()
+    if not base:
+        return True                         # not declared: let ffmpeg find out
+    name = DECODERS.get(base)
+    if not name:
+        return False
+    try:
+        dec = subprocess.run(["ffmpeg", "-hide_banner", "-decoders"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return False
+    return bool(re.search(r"^\s*A\S*\s+%s\s" % re.escape(name), dec, re.M))
+
+
+class Fatal(Exception):
+    """Stop with a message and a nonzero exit code."""
+
+
+class Pipeline:
+    """--play: FIFOs + the muxer (and the AC-4 decoder when it is a separate ffmpeg)."""
+    def __init__(self, args, target, tr, ac4_dec, live):
+        self.args, self.target, self.tr, self.ac4_dec, self.live = args, target, tr, ac4_dec, live
+        self.tmp = tempfile.mkdtemp(prefix="atsc3")
+        self.ff = self.dec = self.viewer = None
+        self.sinks = {}
+        self.gen = 0
+
+    def start(self, video, audio):
+        """Start the muxer for these tracks; returns {tsi: Sink}."""
+        args, tr = self.args, self.tr
+        sfx = "" if not self.gen else str(self.gen)
+        self.gen += 1
+        vpath, apath = os.path.join(self.tmp, "v%s.mp4" % sfx), os.path.join(self.tmp, "a%s.mp4" % sfx)
+        acodec = audio_codec_args() if audio is not None else []
+        # MPEG-TS when the audio is AAC: the app records the exact stream it plays, and
+        # TS can be joined mid-stream (NUT can't). PCM audio needs NUT.
+        mux_fmt = "nut" if "pcm_s16le" in acodec and audio is not None else "mpegts"
+        side = audio is not None and self.ac4_dec and self.ac4_dec != "ffmpeg"
+        cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-copyts"]
+        if video is not None:
+            os.mkfifo(vpath)
+            cmd += ["-i", vpath]
+        if audio is not None:
+            os.mkfifo(apath)
+            if side:
+                # AC-4 -> PCM (timestamps kept) in the side build, then muxed with the video
+                ppath = os.path.join(self.tmp, "pcm%s.nut" % sfx)
+                os.mkfifo(ppath)
+                acmd = [self.ac4_dec, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-copyts", "-i", apath,
+                        "-vn", "-af", AUDIO_FILTER, "-c:a", "pcm_s16le", "-f", "nut", ppath]
+                self.dec = subprocess.Popen(acmd, stdin=subprocess.DEVNULL)
+                cmd += ["-i", ppath]
+            else:
+                cmd += ["-copyts", "-i", apath]
+        afilt = [] if side else ["-af", AUDIO_FILTER]
+        if video is not None and audio is not None:
+            cmd += ["-map", "0:v", "-map", "1:a", "-c:v", "copy"] + afilt + acodec
+        elif video is not None:
+            cmd += ["-c", "copy"]
+        else:
+            cmd += ["-map", "0:a"] + afilt + acodec
+        if args.mux_out:
+            cmd += ["-f", mux_fmt, "-y", args.mux_out]
+            log("starting muxer: " + " ".join(cmd))
+            self.ff = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+        else:
+            cmd += ["-f", "nut", "-"]
+            log("starting player: " + " ".join(cmd))
+            self.ff = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            self.viewer = subprocess.Popen(["ffplay", "-hide_banner", "-loglevel", "warning", "-window_title",
+                                            "%s %s" % (self.target["chan"], self.target["name"]), "-"],
+                                           stdin=self.ff.stdout)
+            self.ff.stdout.close()
+        self.sinks = {}
+        if video is not None:
+            self.sinks[video] = Sink(vpath, "video", self.live)
+        if audio is not None:
+            self.sinks[audio] = Sink(apath, "audio", self.live)
+        return self.sinks
+
+    def kill(self, viewer=True):
+        for p in (self.ff, self.dec, self.viewer if viewer else None):
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+        for p in (self.ff, self.dec):
+            if p is not None:
+                try:
+                    p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+    def restart(self, video, audio):
+        """Nothing has reached the muxer yet (the start gate held it), so the
+        output hasn't been opened: replace the muxer with one for these tracks."""
+        old = self.sinks
+        self.kill()
+        self.ff = self.dec = self.viewer = None
+        for s in old.values():
+            s.close()
+        return self.start(video, audio)
+
+    def finish(self, normal):
+        if normal and self.ff is not None:
+            try:
+                self.ff.wait(timeout=60)        # let it read what was sent, then tidy up
+            except subprocess.TimeoutExpired:
+                pass
+        elif not normal:
+            self.kill(viewer=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pcap", nargs="?", default="-", help="pcap file or - for stdin (default)")
     ap.add_argument("--list", action="store_true", help="print services and tracks, then exit")
     ap.add_argument("--service", help="virtual channel (13.1), serviceId, or name")
-    ap.add_argument("--lang", default=None, help="audio language (eng, spa, ...); default: main role")
+    ap.add_argument("--lang", default=None, help="audio language (en/eng, es/spa, ...); default: main role")
+    ap.add_argument("--audio-tsi", type=int, default=None,
+                    help="audio track by TSI (from the AUDIO: line); falls back to --lang, then the main track")
     ap.add_argument("--out", help="write <out>_video.mp4 / <out>_audio.mp4")
     ap.add_argument("--play", action="store_true", help="play with ffmpeg + ffplay")
     ap.add_argument("--no-audio", action="store_true", help="video only")
@@ -407,7 +672,8 @@ def main():
                     help="ffmpeg build with an AC-4 decoder (default: ~/hdtvmate/ffmpeg-ac4/ffmpeg)")
     args = ap.parse_args()
 
-    src = sys.stdin.buffer if args.pcap == "-" else open(args.pcap, "rb")
+    live = args.pcap == "-"
+    src = sys.stdin.buffer if live else open(args.pcap, "rb")
     services, target, sls_seen, tracks = None, None, False, {}
     # Start on the SLS address remembered from the last tune of this channel instead
     # of waiting for the station's next service list; the SLT still checks it.
@@ -418,194 +684,224 @@ def main():
         log("using cached SLS address %s:%d for %s" % (target["ip"], target["port"], args.service))
     objs = Objects()
     early = {}                              # tsi -> {toi: object} seen before the SLS
-    sinks, ff = [], None
+    sinks, pipe, gate = [], None, None
+    video = audio = None
     t0 = time.time()
+    next_tick, errors, in_setup = 0.0, 0, False
 
-    for ip, port, payload in pcap_packets(src):
-        # 1) LLS -> SLT
-        if services is None and ip == LLS_ADDR and port == LLS_PORT:
-            xml = parse_lls(payload)
-            if xml:
-                services = parse_slt(xml)
-                log("SLT: %d services" % len(services))
-                for s in services:
-                    log("  %-6s %-10s id=%-6s %s%s" % (s["chan"], s["name"], s["id"],
-                        {"1": "ROUTE", "2": "MMTP"}.get(s["proto"], "?"), "  [DRM]" if s["drm"] else ""))
-                if args.service:
-                    found = None
-                    for s in services:
-                        if args.service in (s["chan"], s["id"], s["name"]):
-                            found = s
-                    if not found:
-                        sys.exit("service %r not found" % args.service)
-                    if found["drm"]:
-                        sys.exit("%s is DRM-protected; pick a clear service" % found["name"])
-                    if found["proto"] != "1":
-                        sys.exit("%s uses MMTP (not supported yet)" % found["name"])
-                    moved = target is not None and (target["ip"], target["port"]) != (found["ip"], found["port"])
-                    if moved and sls_seen:
-                        save_cached(cache_key, found)
-                        sys.exit("%s moved to %s:%d since the last tune; pick the channel again"
-                                 % (found["name"], found["ip"], found["port"]))
-                    if target is None or moved:
-                        log("selected %s %s, SLS at %s:%d" % (found["chan"], found["name"], found["ip"], found["port"]))
+    try:
+        for ip, port, payload in pcap_packets(src):
+            try:
+                # 1) LLS -> SLT
+                if services is None and ip == LLS_ADDR and port == LLS_PORT:
+                    xml = parse_lls(payload)
+                    if xml:
+                        services = parse_slt(xml)
+                        log("SLT: %d services" % len(services))
+                        for s in services:
+                            log("  %-6s %-10s id=%-6s %s%s" % (s["chan"], s["name"], s["id"],
+                                {"1": "ROUTE", "2": "MMTP"}.get(s["proto"], "?"), "  [DRM]" if s["drm"] else ""))
+                        if args.service:
+                            found = None
+                            for s in services:
+                                if args.service in (s["chan"], s["id"], s["name"]):
+                                    found = s
+                            if not found:
+                                sys.exit("service %r not found" % args.service)
+                            if found["drm"]:
+                                sys.exit("%s is DRM-protected; pick a clear service" % found["name"])
+                            if found["proto"] != "1":
+                                sys.exit("%s uses MMTP (not supported yet)" % found["name"])
+                            moved = target is not None and (target["ip"], target["port"]) != (found["ip"], found["port"])
+                            if moved and sls_seen:
+                                save_cached(cache_key, found)
+                                sys.exit("%s moved to %s:%d since the last tune; pick the channel again"
+                                         % (found["name"], found["ip"], found["port"]))
+                            if target is None or moved:
+                                log("selected %s %s, SLS at %s:%d" % (found["chan"], found["name"], found["ip"], found["port"]))
+                            else:
+                                log("SLT confirms the cached SLS address")
+                            target = found
+                            save_cached(cache_key, found)
+                        elif not args.list:
+                            sys.exit("give --service (or --list)")
+                    continue
+                if args.list and services is not None and not args.service:
+                    # also show tracks of every clear service? keep it short: done
+                    return
+                if target is not None and ip == target["ip"] and port == target["port"]:
+                    lct = parse_lct(payload)
+                else:
+                    lct = None
+                if lct:
+                    tsi, toi, cp, length, start, data = lct
+
+                    # 2) SLS on TSI 0
+                    if tsi == 0:
+                        if sls_seen:
+                            continue
+                        obj = objs.feed((0, toi), length, start, data)
+                        if obj is None or b"S-TSID" not in obj and b"multipart" not in obj[:400]:
+                            continue
+                        parts = parse_sls(obj)
+                        tr = build_tracks(parts)
+                        if not tr:
+                            continue
+                        sls_seen = in_setup = True
+                        log("tracks:")
+                        for k, v in sorted(tr.items()):
+                            log("  tsi %-3d %-9s %-5s %-18s %s" % (k, v.get("type"), v.get("lang", ""), v.get("codecs", ""), v.get("role", "")))
+                        if args.list:
+                            return
+                        video = next((k for k, v in sorted(tr.items()) if v.get("type") == "video"), None)
+                        auds = [k for k, v in sorted(tr.items()) if v.get("type") == "audio"]
+                        audio = None
+                        if auds and not args.no_audio:
+                            if args.audio_tsi in auds:
+                                audio = args.audio_tsi
+                            if audio is None and args.lang:
+                                audio = next((k for k in auds if lang_match(tr[k].get("lang"), args.lang)), None)
+                            if audio is None:
+                                audio = next((k for k in auds if tr[k].get("role") == "main"), auds[0])
+
+                        ac4_dec = None
+                        acodecs = tr[audio].get("codecs", "") if audio is not None else ""
+                        if args.play and audio is not None and acodecs.startswith("ac-4"):
+                            try:
+                                dec = subprocess.run(["ffmpeg", "-hide_banner", "-decoders"], capture_output=True, text=True).stdout
+                            except FileNotFoundError:
+                                dec = ""
+                            if re.search(r"\bac4\b", dec):
+                                ac4_dec = "ffmpeg"                       # system ffmpeg can do it
+                            elif os.access(args.ac4_ffmpeg, os.X_OK):
+                                ac4_dec = args.ac4_ffmpeg                # side-built AC-4 ffmpeg
+                                log("AC-4 audio via " + ac4_dec)
+                            else:
+                                log("no AC-4 decoder found (system ffmpeg or %s) -> video only" % args.ac4_ffmpeg)
+                                audio = None
+                        elif args.play and audio is not None and not audio_decoder_ok(acodecs):
+                            log("audio codec %s can't be decoded here -> video only" % acodecs)
+                            audio = None
+
+                        announce_audio(tr, auds, audio)
+                        if args.play:
+                            pipe = Pipeline(args, target, tr, ac4_dec, live)
+                            psinks = pipe.start(video, audio)
+                            vsink, asink = psinks.get(video), psinks.get(audio)
+                        else:
+                            base = args.out or ("atsc3_" + target["chan"].replace(".", "_"))
+                            vpath, apath = base + "_video.mp4", base + "_audio.mp4"
+                            log("writing %s%s" % (vpath, (" and " + apath) if audio is not None else ""))
+                            vsink = Sink(vpath, "video") if video is not None else None
+                            asink = Sink(apath, "audio") if audio is not None else None
+                        gate = StartGate()
+                        if video is not None:
+                            tracks[video] = Track(video, tr[video], vsink, gate)
+                            sinks.append(vsink)
+                        if audio is not None:
+                            tracks[audio] = Track(audio, tr[audio], asink, gate)
+                            sinks.append(asink)
+                        in_setup = False
+                        for k, t in tracks.items():
+                            held = early.get(k, {})
+                            for toi_ in [x for x in held if t.is_init(x)]:          # init first
+                                t.on_object(toi_, held[toi_])
+                            for toi_ in sorted(x for x in held if not t.is_init(x)):
+                                t.on_object(toi_, held[toi_])
+                        if early:
+                            log("replayed %d object(s) received before the track list"
+                                % sum(len(v) for k, v in early.items() if k in tracks))
+                        early.clear()
+                        continue
+
+                    # 3) media
+                    t = tracks.get(tsi)
+                    if t is None:
+                        if not sls_seen:
+                            # The track list (SLS) can arrive a second or more after the media
+                            # starts flowing: keep the newest complete objects so playback can
+                            # start from them instead of waiting for the next segment.
+                            obj = objs.feed((tsi, toi), length, start, data)
+                            if obj is not None:
+                                keep = early.setdefault(tsi, {})
+                                keep[toi] = obj
+                                # init TOIs sit at the top of the range (0xFFFFFFxx); keep them
+                                media = sorted(k for k in keep if k < 0xFFFFFF00)
+                                for k in media[:-EARLY_KEEP]:
+                                    del keep[k]
                     else:
-                        log("SLT confirms the cached SLS address")
-                    target = found
-                    save_cached(cache_key, found)
-                elif not args.list:
-                    sys.exit("give --service (or --list)")
-            continue
-        if args.list and services is not None and not args.service:
-            # also show tracks of every clear service? keep it short: done
-            return
-        if target is None or ip != target["ip"] or port != target["port"]:
-            continue
+                        obj = objs.feed((tsi, toi), length, start, data)
+                        if obj is not None:
+                            t.on_object(toi, obj)
+                            if t.info.get("type") == "video" and t.segs and t.segs % 5 == 0 and t.segs != getattr(t, "_rep", 0):
+                                t._rep = t.segs
+                                log("%d video segments (%.0f s of video) after %.0f s" % (t.segs, t.segs * 2.002, time.time() - t0))
+            except (KeyboardInterrupt, BrokenPipeError, SystemExit, Fatal):
+                raise
+            except Exception as e:
+                if in_setup:
+                    raise
+                errors += 1
+                if errors <= 5 or errors % 100 == 0:
+                    log("skipped a damaged packet (%d so far): %s: %s" % (errors, type(e).__name__, e))
 
-        lct = parse_lct(payload)
-        if not lct:
-            continue
-        tsi, toi, cp, length, start, data = lct
-
-        # 2) SLS on TSI 0
-        if tsi == 0:
-            if sls_seen:
+            # housekeeping, a few times a second
+            now = time.time()
+            if now < next_tick:
                 continue
-            obj = objs.feed((0, toi), length, start, data)
-            if obj is None or b"S-TSID" not in obj and b"multipart" not in obj[:400]:
-                continue
-            parts = parse_sls(obj)
-            tr = build_tracks(parts)
-            if not tr:
-                continue
-            sls_seen = True
-            log("tracks:")
-            for k, v in sorted(tr.items()):
-                log("  tsi %-3d %-9s %-5s %-18s %s" % (k, v.get("type"), v.get("lang", ""), v.get("codecs", ""), v.get("role", "")))
-            if args.list:
-                return
-            video = next((k for k, v in sorted(tr.items()) if v.get("type") == "video"), None)
-            auds = [k for k, v in sorted(tr.items()) if v.get("type") == "audio"]
-            audio = None
-            if auds and not args.no_audio:
-                if args.lang:
-                    audio = next((k for k in auds if tr[k].get("lang") == args.lang), None)
-                audio = audio or next((k for k in auds if tr[k].get("role") == "main"), auds[0])
+            next_tick = now + 0.25
+            objs.evict(now, tracks)
+            if gate is not None and gate.start is None and gate.first and now - gate.created > GATE_TIMEOUT:
+                for m in gate.missing():
+                    log("no %s segment from tsi %d after %d s%s -> starting without it"
+                        % (m.info.get("type"), m.tsi, GATE_TIMEOUT, "" if m.init else " (its init segment never arrived)"))
+                if pipe is not None:
+                    gone = set(m.tsi for m in gate.missing())
+                    for k in gone:
+                        del tracks[k]
+                    video = None if video in gone else video
+                    audio = None if audio in gone else audio
+                    psinks = pipe.restart(video, audio)
+                    for k, t in tracks.items():
+                        t.sink = psinks[k]
+                    sinks[:] = list(psinks.values())
+                gate.drop_missing()
+            if pipe is not None:
+                if pipe.ff.poll() is not None:
+                    if any(s.failed for s in sinks):
+                        raise Fatal("player closed the stream")
+                    log("player exited")
+                    break
+                if pipe.dec is not None and pipe.dec.poll() is not None:
+                    raise Fatal("AC-4 decoder stopped (code %d)" % pipe.dec.returncode)
+            for s in sinks:
+                if s.failed is not None:
+                    raise Fatal("player closed the stream" if pipe is not None
+                                else "couldn't write %s: %s" % (s.path, s.failed))
+    finally:
+        normal = sys.exc_info()[0] is None
+        for s in sinks:
+            s.close()
+        for s in sinks:
+            s.t.join(timeout=5 if normal else 0.5)
+        if pipe is not None:
+            pipe.finish(normal)
 
-            ac4_dec = None
-            if args.play and audio is not None and tr[audio].get("codecs", "").startswith("ac-4"):
-                try:
-                    dec = subprocess.run(["ffmpeg", "-hide_banner", "-decoders"], capture_output=True, text=True).stdout
-                except FileNotFoundError:
-                    dec = ""
-                if re.search(r"\bac4\b", dec):
-                    ac4_dec = "ffmpeg"                       # system ffmpeg can do it
-                elif os.access(args.ac4_ffmpeg, os.X_OK):
-                    ac4_dec = args.ac4_ffmpeg                # side-built AC-4 ffmpeg
-                    log("AC-4 audio via " + ac4_dec)
-                else:
-                    log("no AC-4 decoder found (system ffmpeg or %s) -> video only" % args.ac4_ffmpeg)
-                    audio = None
-
-            if args.play:
-                tmp = tempfile.mkdtemp(prefix="atsc3")
-                vpath, apath = os.path.join(tmp, "v.mp4"), os.path.join(tmp, "a.mp4")
-                os.mkfifo(vpath)
-                acodec = audio_codec_args()
-                # MPEG-TS when the audio is AAC: the app records the exact stream it plays, and
-                # TS can be joined mid-stream (NUT can't). PCM audio needs NUT.
-                mux_fmt = "nut" if "pcm_s16le" in acodec and audio is not None else "mpegts"
-                cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-copyts", "-i", vpath]
-                if audio is not None and ac4_dec and ac4_dec != "ffmpeg":
-                    # AC-4 -> PCM (timestamps kept) in the side build, then muxed with the video
-                    os.mkfifo(apath)
-                    ppath = os.path.join(tmp, "pcm.nut")
-                    os.mkfifo(ppath)
-                    acmd = [ac4_dec, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-copyts", "-i", apath,
-                            "-vn", "-af", AUDIO_FILTER, "-c:a", "pcm_s16le", "-f", "nut", ppath]
-                    subprocess.Popen(acmd, stdin=subprocess.DEVNULL)
-                    cmd += ["-i", ppath, "-map", "0:v", "-map", "1:a", "-c:v", "copy"] + acodec
-                elif audio is not None:
-                    os.mkfifo(apath)
-                    cmd += ["-copyts", "-i", apath, "-map", "0:v", "-map", "1:a", "-c:v", "copy",
-                            "-af", AUDIO_FILTER] + acodec
-                else:
-                    cmd += ["-c", "copy"]
-                if args.mux_out:
-                    cmd += ["-f", mux_fmt, "-y", args.mux_out]
-                    log("starting muxer: " + " ".join(cmd))
-                    ff = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
-                else:
-                    cmd += ["-f", "nut", "-"]
-                    log("starting player: " + " ".join(cmd))
-                    ff = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-                    subprocess.Popen(["ffplay", "-hide_banner", "-loglevel", "warning",
-                                      "-window_title", "%s %s" % (target["chan"], target["name"]), "-"],
-                                     stdin=ff.stdout)
-                    ff.stdout.close()
-            else:
-                base = args.out or ("atsc3_" + target["chan"].replace(".", "_"))
-                vpath, apath = base + "_video.mp4", base + "_audio.mp4"
-                log("writing %s%s" % (vpath, (" and " + apath) if audio is not None else ""))
-            gate = StartGate()
-            if video is not None:
-                tracks[video] = Track(video, tr[video], Sink(vpath, "video"), gate)
-                sinks.append(tracks[video].sink)
-            if audio is not None:
-                tracks[audio] = Track(audio, tr[audio], Sink(apath, "audio"), gate)
-                sinks.append(tracks[audio].sink)
-            for k, t in tracks.items():
-                held = early.get(k, {})
-                for toi_ in [x for x in held if t.is_init(x)]:          # init first
-                    t.on_object(toi_, held[toi_])
-                for toi_ in sorted(x for x in held if not t.is_init(x)):
-                    t.on_object(toi_, held[toi_])
-            if early:
-                log("replayed %d object(s) received before the track list"
-                    % sum(len(v) for k, v in early.items() if k in tracks))
-            early.clear()
-            continue
-
-        # 3) media
-        t = tracks.get(tsi)
-        if t is None:
-            if not sls_seen:
-                # The track list (SLS) can arrive a second or more after the media
-                # starts flowing: keep the newest complete objects so playback can
-                # start from them instead of waiting for the next segment.
-                obj = objs.feed((tsi, toi), length, start, data)
-                if obj is not None:
-                    keep = early.setdefault(tsi, {})
-                    keep[toi] = obj
-                    # init TOIs sit at the top of the range (0xFFFFFFxx); keep them
-                    media = sorted(k for k in keep if k < 0xFFFFFF00)
-                    for k in media[:-EARLY_KEEP]:
-                        del keep[k]
-            continue
-        obj = objs.feed((tsi, toi), length, start, data)
-        if obj is not None:
-            t.on_object(toi, obj)
-            if t.info.get("type") == "video" and t.segs and t.segs % 5 == 0 and t.segs != getattr(t, "_rep", 0):
-                t._rep = t.segs
-                log("%d video segments (%.0f s of video) after %.0f s" % (t.segs, t.segs * 2.002, time.time() - t0))
-        if ff is not None and ff.poll() is not None:
-            log("player exited")
-            break
-
-    for s in sinks:
-        s.close()
-    for s in sinks:
-        s.t.join(timeout=5)
     if services is None:
         log("no SLT seen (is this an ATSC 3.0 capture?)")
     elif target and not sls_seen:
         log("no SLS seen for the service")
     for t in tracks.values():
         log("%s: %d segments" % (t.info.get("type"), t.segs))
+    if errors:
+        log("%d damaged packet(s) skipped" % errors)
 
 
 if __name__ == "__main__":
     try:
         main()
+    except Fatal as e:
+        log(str(e))
+        sys.exit(1)
     except (KeyboardInterrupt, BrokenPipeError):
         pass

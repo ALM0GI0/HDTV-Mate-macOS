@@ -10,11 +10,44 @@ import json, struct, sys, time
 GPS_EPOCH = 315964800          # 1980-01-06 00:00:00 UTC as Unix time
 
 
+def _crc_table():
+    t = []
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) if c & 0x80000000 else (c << 1)
+        t.append(c & 0xFFFFFFFF)
+    return t
+
+
+_CRC = _crc_table()
+
+
+def crc_ok(sec):
+    """MPEG-2 CRC32 (ISO 13818-1 Annex A) over a whole long-form section, CRC
+    included, is 0. Short-form sections (no CRC) are accepted as they are."""
+    if not sec[1] & 0x80:
+        return True
+    if len(sec) < 8:
+        return False
+    c = 0xFFFFFFFF
+    tab = _CRC
+    for b in sec:
+        c = ((c << 8) & 0xFFFFFFFF) ^ tab[(c >> 24) ^ b]
+    return c == 0
+
+
 class Sections:
-    """Reassemble MPEG-TS PSI sections for a set of PIDs."""
+    """Reassemble MPEG-TS PSI sections for a set of PIDs.
+
+    A continuity-counter break (a lost packet) drops the partial section rather
+    than splicing unrelated bytes into it, and sections whose CRC32 doesn't match
+    are dropped (`bad_crc` counts them)."""
     def __init__(self, pids):
         self.pids = set(pids)
         self.buf = {}
+        self.cc = {}
+        self.bad_crc = 0
 
     def add_pid(self, pid):
         self.pids.add(pid)
@@ -31,14 +64,21 @@ class Sections:
             afc = (p[3] >> 4) & 3
             if not afc & 1:
                 continue
+            cc, last = p[3] & 0x0F, self.cc.get(pid)
+            if cc == last:
+                continue                                # duplicate packet
+            self.cc[pid] = cc
+            broken = last is not None and cc != (last + 1) & 0x0F
+            if broken:
+                self.buf.pop(pid, None)                 # lost packet(s): drop the partial section
             off = 4 + (1 + p[4] if afc & 2 else 0)
             pl = p[off:]
             if p[1] & 0x40:
                 if not pl:
                     continue
                 ptr = pl[0]
-                prev = self.buf.get(pid, b"") + pl[1:1 + ptr]
-                out += self._drain(pid, prev, final=True)
+                if pid in self.buf:
+                    out += self._drain(pid, self.buf[pid] + pl[1:1 + ptr], final=True)
                 self.buf[pid] = pl[1 + ptr:]
             elif pid in self.buf:
                 self.buf[pid] += pl
@@ -53,7 +93,10 @@ class Sections:
             slen = ((b[1] & 0x0F) << 8) | b[2]
             if len(b) < 3 + slen:
                 break
-            out.append((pid, b[:3 + slen]))
+            if crc_ok(b[:3 + slen]):
+                out.append((pid, b[:3 + slen]))
+            else:
+                self.bad_crc += 1
             b = b[3 + slen:]
         if not final:
             self.buf[pid] = b if (b and b[0] != 0xFF) else b""
@@ -139,22 +182,28 @@ def decode(ts):
     pending = ts
     for _ in range(2):           # pass 1 finds MGT -> EIT PIDs; pass 2 reads EITs
         for pid, s in secs.feed(pending):
-            tid = s[0]
-            if pid == 0x1FFB and tid in (0xC8, 0xC9) and not vct:
-                vct = parse_vct(s)
-            elif pid == 0x1FFB and tid == 0xC7 and not mgt:
-                mgt = parse_mgt(s)
-            elif pid == 0x1FFB and tid == 0xCD:
-                gps_offset = s[13]
-            elif tid == 0xCB:
-                eit_raw.append(s)
+            try:
+                tid = s[0]
+                if pid == 0x1FFB and tid in (0xC8, 0xC9) and not vct:
+                    vct = parse_vct(s)
+                elif pid == 0x1FFB and tid == 0xC7 and not mgt:
+                    mgt = parse_mgt(s)
+                elif pid == 0x1FFB and tid == 0xCD:
+                    gps_offset = s[13]
+                elif tid == 0xCB:
+                    eit_raw.append(s)
+            except (IndexError, ValueError, struct.error):
+                pass                                # damaged section: skip it
         eit_pids = [p for t, p in mgt.items() if 0x0100 <= t <= 0x017F]   # EIT-0 .. EIT-127
         if not eit_pids or eit_raw:
             break
         secs = Sections(eit_pids)
     events = {}
     for s in eit_raw:
-        sid, ev = parse_eit(s, gps_offset)
+        try:
+            sid, ev = parse_eit(s, gps_offset)
+        except (IndexError, ValueError, struct.error):
+            continue
         lst = events.setdefault(sid, [])
         for e in ev:
             if e not in lst:

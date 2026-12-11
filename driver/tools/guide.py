@@ -12,7 +12,7 @@ Progress goes to stderr as "PROGRESS: ..." and every save as "GUIDE: ...", which
 app watches to reload the channel list. Guide data only replaces events in the time
 range it covers, so older far-ahead data is kept until newer data arrives.
 """
-import json, os, signal, subprocess, sys, tempfile, time
+import json, os, signal, struct, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import psip
 
@@ -84,7 +84,7 @@ class Reader:
         for pid, s in self.secs.feed(data[:cut]):
             try:
                 self._section(pid, s)
-            except (IndexError, ValueError):
+            except (IndexError, ValueError, struct.error):
                 pass                                # damaged section (dropped packets)
 
     def _section(self, pid, s):

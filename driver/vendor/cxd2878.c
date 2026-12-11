@@ -5925,8 +5925,15 @@ static void cxd2878_alp_process_ts(struct cxd2878_dev *dev,
 	if (pkt[0] != 0x47)
 		return;
 
-	if (pkt[1] & 0x80)
+	if (pkt[1] & 0x80) {
+		/* Uncorrectable packet: none of its bytes (pointer, PID, payload) can be
+		 * trusted, and ALP-div-TS has no continuity counter to catch a splice.
+		 * Drop it and the ALP packet in progress, so the corruption becomes a
+		 * loss; reassembly restarts at the next PUSI. */
 		dev->alp_ts_stats.ts_tei++;
+		alp_ctx_reset(dev);
+		return;
+	}
 
 	pid = ((pkt[1] & 0x1F) << 8) | pkt[2];
 	if (pid == 0x1FFF) {
@@ -5954,9 +5961,7 @@ static void cxd2878_alp_process_ts(struct cxd2878_dev *dev,
 				dev->alp_ts_stats.frame_err_pusi++;
 		}
 
-		/* Only reset on non-TEI PUSI; TEI pointer is unreliable */
-		if (!(pkt[1] & 0x80))
-			alp_ctx_reset(dev);
+		alp_ctx_reset(dev);
 
 		remaining = CXD2878_ALP_TS_PAYLOAD - 1 - pointer;
 		if (remaining > 0) {
@@ -5981,10 +5986,13 @@ void cxd2878_alp_feed_raw(struct cxd2878_dev *dev, struct alp_dev *alp,
 	dev->alp_ts_stats.raw_bytes_in += len;
 
 	for (pos = 0; pos + 188 <= len; pos += 188) {
-		if (buf[pos] == 0x47)
+		if (buf[pos] == 0x47) {
 			cxd2878_alp_process_ts(dev, alp, buf + pos);
-		else
+		} else {
+			/* a lost packet: don't splice the next one onto the ALP in progress */
 			dev->alp_ts_stats.ts_sync_miss++;
+			alp_ctx_reset(dev);
+		}
 	}
 }
 EXPORT_SYMBOL_GPL(cxd2878_alp_feed_raw);

@@ -459,6 +459,8 @@ static FILE *g_ts_out, *g_pcap, *g_guide_out;
 static struct alp_dev *g_alp;
 static struct dvb_frontend *g_fe;
 static u64 g_ts_bytes, g_ts_pkts, g_ts_sync_miss, g_usb_err, g_ts_tei, g_ts_cc_err;
+static u64 g_ip_bad;            /* IP packets dropped: bad IPv4/UDP checksum or length */
+static volatile int g_disconnected;
 static u8 g_cc[8192];
 
 struct flow { u32 dst; u16 port; u64 pkts, bytes; };
@@ -568,12 +570,62 @@ static void handle_lls(const u8 *p, u32 len)
 	}
 }
 
+/* Internet checksum helpers (RFC 1071): sum 16-bit big-endian words */
+static u32 csum_add(u32 sum, const u8 *p, u32 n)
+{
+	u32 i;
+	for (i = 0; i + 1 < n; i += 2)
+		sum += ((u32)p[i] << 8) | p[i + 1];
+	if (n & 1)
+		sum += (u32)p[n - 1] << 8;
+	return sum;
+}
+
+static u16 csum_fold(u32 sum)
+{
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return (u16)sum;
+}
+
+/*
+ * Check an IPv4 packet from the ALP layer. Returns the length to pass on (trimmed
+ * to the IP total length and, for UDP, to the UDP length), or 0 if the packet is
+ * damaged: bad header/UDP checksum or a length that doesn't fit. A weak signal can
+ * corrupt bytes that the demod doesn't flag; dropping the packet turns that into a
+ * loss the ROUTE receiver can see instead of bad data inside a "complete" segment.
+ */
+static u32 ip_check(const u8 *ip, u32 len)
+{
+	if (len < 20 || (ip[0] >> 4) != 4) return 0;
+	u32 ihl = (ip[0] & 0xf) * 4;
+	if (ihl < 20 || ihl > len) return 0;
+	if (csum_fold(csum_add(0, ip, ihl)) != 0xffff) return 0;
+	u32 tot = ((u32)ip[2] << 8) | ip[3];
+	if (tot < ihl || tot > len) return 0;          /* truncated */
+	len = tot;
+	if (ip[9] != 17) return len;
+	if (len < ihl + 8) return 0;
+	const u8 *udp = ip + ihl;
+	u32 ulen = ((u32)udp[4] << 8) | udp[5];
+	if (ulen < 8 || ihl + ulen > len) return 0;
+	if (udp[6] | udp[7]) {                          /* 0 = sender didn't compute one */
+		u32 sum = csum_add(0, ip + 12, 8);          /* pseudo-header: src, dst */
+		sum += 17 + ulen;                           /* protocol, UDP length */
+		sum = csum_add(sum, udp, ulen);
+		if (csum_fold(sum) != 0xffff) return 0;
+	}
+	return ihl + ulen;
+}
+
 static void pcap_write(const u8 *ip, u32 len);
 static void on_ip(void *priv, const u8 *ip, u32 len)
 {
 	(void)priv;
+	u32 ok = ip_check(ip, len);
+	if (!ok) { g_ip_bad++; return; }
+	len = ok;
 	if (g_pcap) pcap_write(ip, len);
-	if ((ip[0] >> 4) != 4) return;
 	u32 ihl = (ip[0] & 0xf) * 4;
 	u32 dst = ((u32)ip[16] << 24) | ((u32)ip[17] << 16) | ((u32)ip[18] << 8) | ip[19];
 	u16 dport = 0;
@@ -723,12 +775,14 @@ static void *event_thread(void *arg)
 {
 	(void)arg;
 	struct timeval tv = { 0, 100000 };
+	int waited = 0;
 	for (;;) {
 		libusb_handle_events_timeout(B.ctx, &tv);
 		if (g_stop) {
 			int busy = 0;
 			for (int i = 0; i < URB_COUNT; i++) if (g_xfers[i] && g_xfers[i]->user_data) busy = 1;
-			if (!busy) break;
+			/* cancelled transfers complete within ms; after an unplug some may never */
+			if (!busy || ++waited > 30) break;
 		}
 	}
 	return NULL;
@@ -833,6 +887,39 @@ static void status_line(struct dvb_frontend *fe, enum fe_status st, char *out, s
 /* ======================= main ======================= */
 
 static void on_sig(int s) { (void)s; g_stop = 1; }
+
+/* Exit code when the stick goes away mid-run, so callers (scan, guide refresh,
+ * atsc3play) end instead of waiting on a stream that will never come back. */
+#define EXIT_DISCONNECTED 4
+
+/*
+ * Called after each status read. A failed read alone isn't proof (an I2C hiccup);
+ * the bridge itself not answering is. Returns 1 once that has lasted `limit` calls.
+ */
+static int usb_gone(int read_failed, int limit)
+{
+	static int fails;
+	u32 v = 0;
+	if (!read_failed) { fails = 0; return 0; }
+	pthread_mutex_lock(&io_lock);
+	int r = it_fw_version(&v);
+	pthread_mutex_unlock(&io_lock);
+	if (!r) { fails = 0; return 0; }
+	return ++fails >= limit;
+}
+
+static int all_transfers_dead(void)
+{
+	for (int i = 0; i < URB_COUNT; i++)
+		if (g_xfers[i] && g_xfers[i]->user_data) return 0;
+	return 1;
+}
+
+static void report_disconnect(void)
+{
+	if (!g_disconnected) fprintf(stderr, "\n[usb] HDTV Mate disconnected\n");
+	g_disconnected = 1;
+}
 
 static void usage(const char *p)
 {
@@ -940,7 +1027,11 @@ int main(int argc, char **argv)
 				int polls = sys == 3 ? 30 : 15;
 				for (int i = 0; i < polls && !g_stop; i++) {
 					msleep(100);
-					g_fe->ops.read_status(g_fe, &st);
+					if (usb_gone(g_fe->ops.read_status(g_fe, &st) != 0, 30)) {
+						report_disconnect();
+						g_stop = 1;
+						break;
+					}
 					if (st & FE_HAS_LOCK) break;
 					/* ATSC 3.0 L1 detected but not locked yet: give it more time */
 					if (sys == 3 && (st & FE_HAS_SIGNAL) && i == polls - 1 && polls < 60) polls = 60;
@@ -956,7 +1047,8 @@ int main(int argc, char **argv)
 			if (!locked && kshim_verbose)
 				fprintf(stderr, "\r  RF %2u  no lock  %s\n", ch, line);
 		}
-		fprintf(stderr, "\r%-60s\nScan done: %u station(s) locked.\n", "", found);
+		if (!g_disconnected)
+			fprintf(stderr, "\r%-60s\nScan done: %u station(s) locked.\n", "", found);
 		goto done;
 	}
 
@@ -993,7 +1085,11 @@ int main(int argc, char **argv)
 		enum fe_status st = 0;
 		char line[160];
 		sleep(1);
-		g_fe->ops.read_status(g_fe, &st);
+		int rs = g_fe->ops.read_status(g_fe, &st);
+		if (!g_stop && (all_transfers_dead() || usb_gone(rs != 0, 3))) {
+			report_disconnect();
+			break;
+		}
 		status_line(g_fe, st, line, sizeof(line));
 		pthread_mutex_lock(&out_lock);
 		u64 b = g_ts_bytes;
@@ -1032,15 +1128,17 @@ int main(int argc, char **argv)
 			(unsigned long long)s->ts_reassembled, (unsigned long long)s->ts_tei,
 			(unsigned long long)s->ts_sync_miss, (unsigned long long)s->frame_err_pusi);
 	}
+	if (atsc3)
+		fprintf(stderr, "IP packets dropped (bad checksum/length): %llu\n", (unsigned long long)g_ip_bad);
 	fprintf(stderr, "USB errors: %llu\n", (unsigned long long)g_usb_err);
 
 done:
-	if (g_fe && g_fe->ops.sleep) g_fe->ops.sleep(g_fe);
+	if (g_fe && g_fe->ops.sleep && !g_disconnected) g_fe->ops.sleep(g_fe);
 	if (g_ts_out && g_ts_out != stdout) fclose(g_ts_out);
 	if (g_pcap && g_pcap != stdout) fclose(g_pcap);
 	if (g_guide_out) fclose(g_guide_out);
 	libusb_release_interface(B.h, 0);
 	libusb_close(B.h);
 	libusb_exit(B.ctx);
-	return 0;
+	return g_disconnected ? EXIT_DISCONNECTED : 0;
 }
