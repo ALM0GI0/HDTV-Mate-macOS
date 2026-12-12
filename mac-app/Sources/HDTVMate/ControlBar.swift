@@ -167,6 +167,12 @@ struct RightControls: View {
             Button { tv.stop() } label: { Label("Stop", systemImage: "stop.fill") }
                 .help("Stop (⌘.)")
                 .disabled(tv.playing == nil)
+            if fullScreen {
+                Button { tv.toggleSignalDetails() } label: {
+                    Label(tv.signalDetailsShown ? "Hide Signal Details" : "Show Signal Details", systemImage: "sidebar.right")
+                }
+                .help("Show or hide signal details (⌥⌘I)")
+            }
             Button { tv.toggleFullScreen() } label: {
                 Label(fullScreen ? "Exit Full Screen" : "Full Screen",
                       systemImage: fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")

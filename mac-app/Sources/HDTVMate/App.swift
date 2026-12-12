@@ -121,7 +121,7 @@ struct TVCommands: Commands {
             }
         }
         CommandGroup(after: .sidebar) {
-            Button(tv.showInspector ? "Hide Signal Details" : "Show Signal Details") { tv.showInspector.toggle() }
+            Button(tv.signalDetailsShown ? "Hide Signal Details" : "Show Signal Details") { tv.toggleSignalDetails() }
                 .keyboardShortcut("i", modifiers: [.command, .option])
             Divider()
         }

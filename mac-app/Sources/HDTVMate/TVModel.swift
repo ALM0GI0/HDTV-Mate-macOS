@@ -250,6 +250,14 @@ final class TVModel: ObservableObject {
     @Published var showInspector: Bool = UserDefaults.standard.bool(forKey: "showInspector") {
         didSet { UserDefaults.standard.set(showInspector, forKey: "showInspector") }
     }
+    /// Full screen ("theater") is on. Signal details there are separate from the window's
+    /// setting, so full screen always starts with just the picture.
+    @Published var isTheater = false
+    @Published var inspectorInTheater = false
+    var signalDetailsShown: Bool { isTheater ? inspectorInTheater : showInspector }
+    func toggleSignalDetails() {
+        if isTheater { inspectorInTheater.toggle() } else { showInspector.toggle() }
+    }
     @Published var showDRM: Bool {
         didSet { UserDefaults.standard.set(showDRM, forKey: "showDRM") }
     }

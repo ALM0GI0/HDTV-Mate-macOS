@@ -65,6 +65,12 @@ enum UITestHook {
         switch a[0] {
         case "wait":
             busyUntil = Date().addingTimeInterval(Double(a.count > 1 ? a[1] : "1") ?? 1)
+        case "greenbutton":   // what the window's green button does (bypasses the app's own toggle)
+            mainWindow?.toggleFullScreen(nil)
+        case "windows":
+            for w in NSApp.windows {
+                note("window \(type(of: w)) '\(w.title)' frame=\(w.frame) alpha=\(w.alphaValue) visible=\(w.isVisible) level=\(w.level.rawValue)")
+            }
         case "snap":
             snap(a.count > 1 ? a[1] : "snap")
         case "play":
@@ -85,6 +91,7 @@ enum UITestHook {
                 case "cmd": flags.insert(.command)
                 case "shift": flags.insert(.shift)
                 case "opt": flags.insert(.option)
+                case "ctrl": flags.insert(.control)
                 default: break
                 }
             }

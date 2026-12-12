@@ -50,14 +50,14 @@ struct ContentView: View {
                 }
                 // side panel (works on macOS 13; .inspector needs 14)
                 // only when there's room for it next to a usable picture (else it would push the window wider)
-                if tv.showInspector && !theater && g.size.width >= 680 {
+                if tv.signalDetailsShown && g.size.width >= 680 {
                     Divider()
                     SignalPanel(live: tv.live)
                         .frame(width: 290)
                         .transition(reduceMotion ? .opacity : .move(edge: .trailing))
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: tv.showInspector)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: tv.signalDetailsShown)
             .frame(width: g.size.width, height: g.size.height)
           }
         }
@@ -65,17 +65,28 @@ struct ContentView: View {
         .navigationSubtitle(subtitle)
         .toolbar { toolbar }
         .toolbar(theater ? .hidden : .visible, for: .windowToolbar)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { n in
-            // Full screen from the green button, the menu or a double-click is always theater.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { n in
+            // Full screen from the green button, the menu or a double-click is always theater,
+            // switched on before macOS starts the animation so no title bar comes along.
             guard let w = n.object as? NSWindow, w === tv.player.view.window else { return }
-            if !theater { enterTheater(toggleWindow: false) }
-            w.toolbar?.isVisible = false
+            if !theater { enterTheater() }
+            FullScreenChrome.hide(true, in: w)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { n in
+            guard let w = n.object as? NSWindow, w === tv.player.view.window else { return }
+            FullScreenChrome.hide(true, in: w)
+            // macOS creates the title-bar strip window as the animation ends; catch it once it exists
+            for delay in [0.1, 0.5, 1.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    if w.styleMask.contains(.fullScreen) { FullScreenChrome.hide(true, in: w) }
+                }
+            }
             NSApp.presentationOptions = [.fullScreen, .autoHideToolbar, .autoHideMenuBar, .autoHideDock]
             NSCursor.setHiddenUntilMouseMoves(true)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { n in
             guard let w = n.object as? NSWindow, w === tv.player.view.window else { return }
-            w.toolbar?.isVisible = true
+            FullScreenChrome.hide(false, in: w)
             if theater { leaveTheater() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { n in
@@ -133,23 +144,20 @@ struct ContentView: View {
         }
     }
 
-    /// Double-click the video (or press Esc to leave): full screen with nothing but the picture.
+    /// Double-click the video, the full screen button, the green button, ⌃⌘F or Esc all just
+    /// ask macOS; the will-enter / will-exit notifications switch the picture-only view on
+    /// and off, so every way in or out behaves the same.
     private func toggleTheater() {
-        if theater {
-            let window = tv.player.view.window
-            leaveTheater()
-            if window?.styleMask.contains(.fullScreen) == true { window?.toggleFullScreen(nil) }
-        } else {
-            enterTheater(toggleWindow: true)
-        }
+        tv.player.view.window?.toggleFullScreen(nil)
     }
 
-    private func enterTheater(toggleWindow: Bool) {
+    private func enterTheater() {
         withAnimation(.easeInOut(duration: 0.2)) {
             theater = true
             columns = .detailOnly
         }
-        if toggleWindow, let w = tv.player.view.window, !w.styleMask.contains(.fullScreen) { w.toggleFullScreen(nil) }
+        tv.inspectorInTheater = false
+        tv.isTheater = true
         NSCursor.setHiddenUntilMouseMoves(true)
     }
 
@@ -161,6 +169,7 @@ struct ContentView: View {
             controlsVisible = false
             columns = .all
         }
+        tv.isTheater = false
     }
 
     /// In full screen the controls appear when the mouse moves and fade after a moment,
@@ -175,5 +184,23 @@ struct ContentView: View {
         }
         hideControls = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+}
+
+/// In full screen macOS keeps a separate title-bar strip window at the top of the screen
+/// (it slides down with the toolbar). With the toolbar hidden it only ever showed as a
+/// thin line that flickered whenever the title updated, so make it invisible there.
+enum FullScreenChrome {
+    static func hide(_ hidden: Bool, in window: NSWindow) {
+        window.toolbar?.isVisible = !hidden
+        window.titlebarSeparatorStyle = hidden ? .none : .automatic
+        for w in NSApp.windows where w !== window && isTitlebarStrip(w) {
+            w.alphaValue = hidden ? 0 : 1
+        }
+    }
+
+    static func isTitlebarStrip(_ w: NSWindow) -> Bool {
+        let cls = String(describing: type(of: w))
+        return cls.contains("FullScreen") || cls.contains("Titlebar") || cls.contains("ToolbarFull")
     }
 }
