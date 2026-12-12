@@ -151,6 +151,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # only for release-notes/<tag>.md, the "what's new" text written for each version
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: release-notes
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -166,7 +171,16 @@ jobs:
           echo "Release assets:"
           ls -lh dist
 
-          cat > notes.md <<'EOF'
+          # What's new in this version first, then downloads and install help.
+          : > notes.md
+          if [ -f "release-notes/${GITHUB_REF_NAME}.md" ]; then
+            cat "release-notes/${GITHUB_REF_NAME}.md" >> notes.md
+            printf '\n' >> notes.md
+          else
+            echo "::warning::No release-notes/${GITHUB_REF_NAME}.md: the release has no what's-new section"
+          fi
+
+          cat >> notes.md <<'EOF'
           ## Downloads
 
           - **HDTV-Mate-Apple-Silicon.dmg**: Apple Silicon Macs (M1, M2, M3, M4 and newer)
@@ -219,6 +233,12 @@ jobs:
               dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
+
+            # a re-run (e.g. after moving the tag to a fixed commit) also refreshes the notes
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "HDTV Mate ${GITHUB_REF_NAME#v}" \
+              --notes-file notes.md
 
           else
 
