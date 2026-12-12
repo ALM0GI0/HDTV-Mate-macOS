@@ -13,6 +13,8 @@ struct ContentView: View {
     @State private var overControls = false
     @State private var hideControls: DispatchWorkItem?
     @State private var lastHover: CGPoint?
+    /// Full screen: signal details slid in because the mouse reached the right edge.
+    @State private var peekInspector = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columns) {
@@ -38,6 +40,14 @@ struct ContentView: View {
                     }
                     .onContinuousHover { phase in
                         guard theater, case .active(let p) = phase else { return }
+                        // right edge: slide the signal details in (like the channel list on the left)
+                        if !tv.inspectorInTheater {
+                            if p.x >= g.size.width - 4, !peekInspector {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { peekInspector = true }
+                            } else if peekInspector, p.x < g.size.width - 330 {
+                                withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { peekInspector = false }
+                            }
+                        }
                         // ignore sub-pixel jitter so the controls only appear when you actually move the mouse
                         if let last = lastHover, abs(last.x - p.x) + abs(last.y - p.y) < 6 { return }
                         lastHover = p
@@ -58,13 +68,25 @@ struct ContentView: View {
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: tv.signalDetailsShown)
+            .overlay(alignment: .trailing) {
+                if theater && peekInspector && !tv.inspectorInTheater {
+                    SignalPanel(live: tv.live)
+                        .frame(width: 290)
+                        .frame(maxHeight: .infinity)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                        .shadow(color: .black.opacity(0.35), radius: 12)
+                        .onHover { inside in
+                            if !inside { withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { peekInspector = false } }
+                        }
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+                }
+            }
             .frame(width: g.size.width, height: g.size.height)
           }
         }
         .navigationTitle(tv.playing.map { "\($0.label)  \($0.name)" } ?? "HDTV Mate")
         .navigationSubtitle(subtitle)
         .toolbar { toolbar }
-        .toolbar(theater ? .hidden : .visible, for: .windowToolbar)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { n in
             // Full screen from the green button, the menu or a double-click is always theater,
             // switched on before macOS starts the animation so no title bar comes along.
@@ -92,6 +114,9 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { n in
             guard let w = n.object as? NSWindow, w === tv.player.view.window else { return }
             NSApp.presentationOptions = []
+            // the toolbar was hidden for full screen; make sure it's back once macOS is done
+            w.toolbar?.isVisible = true
+            DispatchQueue.main.async { if !w.styleMask.contains(.fullScreen) { w.toolbar?.isVisible = true } }
         }
         .onChange(of: tv.sheet) { which in
             // other parts of the app (notices, the test hook) ask for a window this way
@@ -170,6 +195,7 @@ struct ContentView: View {
             columns = .all
         }
         tv.isTheater = false
+        peekInspector = false
     }
 
     /// In full screen the controls appear when the mouse moves and fade after a moment,

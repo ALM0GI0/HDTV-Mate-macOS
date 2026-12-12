@@ -69,7 +69,7 @@ enum UITestHook {
             mainWindow?.toggleFullScreen(nil)
         case "windows":
             for w in NSApp.windows {
-                note("window \(type(of: w)) '\(w.title)' frame=\(w.frame) alpha=\(w.alphaValue) visible=\(w.isVisible) level=\(w.level.rawValue)")
+                note("window \(type(of: w)) '\(w.title)' frame=\(w.frame) alpha=\(w.alphaValue) visible=\(w.isVisible) level=\(w.level.rawValue) toolbar=\(w.toolbar.map { "\($0.isVisible) items=\($0.items.count)" } ?? "none")")
             }
         case "snap":
             snap(a.count > 1 ? a[1] : "snap")
