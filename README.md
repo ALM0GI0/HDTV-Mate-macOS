@@ -1,303 +1,262 @@
+<div align="center">
+
+<img src="docs/images/app-icon.png" width="128" alt="HDTV Mate app icon">
+
 # HDTV Mate for macOS
 
-**Watch over-the-air ATSC 1.0 and ATSC 3.0 television on your Mac with the GTMedia HDTV Mate USB tuner.**
+**Free over-the-air TV on your Mac.** ATSC 1.0 and NextGen TV (ATSC 3.0), live, paused, recorded,<br>
+with the GTMedia HDTV Mate USB tuner and a native, cinema-style Mac app.
 
-HDTV Mate is an independent macOS television application for the GTMedia HDTV Mate. It combines a native SwiftUI interface with a custom USB tuner utility and media-processing tools to scan channels, monitor reception, display program information, and play supported broadcasts.
+[![Download](https://img.shields.io/github/v/release/ALM0GI0/HDTV-Mate-macOS?label=download&color=0A84FF&style=for-the-badge)](https://github.com/ALM0GI0/HDTV-Mate-macOS/releases/latest)
+&nbsp;
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-1c1c1e?style=for-the-badge&logo=apple&logoColor=white)
+&nbsp;
+![Apple Silicon and Intel](https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-native-1c1c1e?style=for-the-badge)
+&nbsp;
+[![License: MIT](https://img.shields.io/badge/license-MIT-30d158?style=for-the-badge)](#license)
 
-The project is experimental, especially its ATSC 3.0 playback support. Not every station, service type, audio codec, or broadcast configuration is guaranteed to work.
+[**Download**](#download) &nbsp;·&nbsp; [Features](#features) &nbsp;·&nbsp; [Screenshots](#screenshots) &nbsp;·&nbsp; [Build from source](#build) &nbsp;·&nbsp; [Troubleshooting](#troubleshooting)
 
-## Features
+<br>
 
-### Television
-- ATSC 1.0 (8VSB) and experimental ATSC 3.0 reception.
-- Automatic channel scanning.
-- Channel names, virtual channel numbers, and station information.
-- Live television playback.
-- Favorite channels and recently selected channel persistence.
+<img src="docs/images/main-window.png" width="900" alt="The HDTV Mate window: a dark channel list with colored station tiles on the left, favorite channels as large tiles in the middle, and a floating glass control bar at the bottom">
 
-### Reception monitoring
-- RF signal-strength readings (dBm).
-- Signal-to-noise ratio (SNR) readings (dB).
-- Tuner status and lock information.
-- Live reception statistics.
+</div>
 
-### Program information
-- ATSC 1.0 PSIP channel and program information.
-- Electronic program guide data from supported PSIP tables.
-- ATSC 3.0 LLS / SLT service discovery.
-- Audio-language selection for supported ATSC 3.0 services.
+<br>
 
-### ATSC 3.0 playback
-- Experimental ROUTE/DASH playback.
-- LLS and SLT signaling processing.
-- SLS and S-TSID processing.
-- ROUTE/LCT object reconstruction.
-- MPEG-DASH manifest processing.
-- Audio and video track handling.
-- AC-4 audio decoding when a compatible decoder is installed or bundled.
+<a id="features"></a>
 
-### Implementation
-- Direct USB communication using libusb.
-- Custom `hdtvmate` tuner utility.
-- GTMedia HDTV Mate firmware handling.
-- Bundled Python runtime and supporting scripts in packaged builds.
-- FFmpeg-based media processing.
-- MPV-based video playback.
+## ✨ Features
 
-## Hardware and system requirements
+<table>
+<tr>
+<td width="50%" valign="top">
 
-- GTMedia HDTV Mate USB television tuner.
-- Suitable antenna and coax connection for your local broadcasts.
-- Mac with a USB port, or a compatible USB adapter/hub.
-- macOS 13 Ventura or newer is specified by the app's `Info.plist`.
-- An internet connection for the first source build, because the packaging script downloads and builds several dependencies.
+### 📺 Live TV, edge to edge
+ATSC 1.0 and **NextGen TV (ATSC 3.0)** in one channel list. The picture fills the window, the controls float over it in glass and fade away while you watch, and full screen is a double-click away.
 
-The packaging script builds for the architecture of the Mac it runs on (`x86_64` on Intel, `arm64` on Apple Silicon). Releases include both, built automatically on GitHub's Intel and Apple Silicon Macs.
+</td>
+<td width="50%" valign="top">
 
-## Install a prebuilt release
+### ⏯️ Pause & rewind live TV
+Pause the game and pick up where you left off, jump back 10 seconds, skip ahead 30, and catch up to live. The buffer lives on disk, up to two hours.
 
-Check the [GitHub Releases](https://github.com/ALM0GI0/HDTV-Mate-macOS/releases) page for a packaged download. Each release has a disk image for each kind of Mac: `HDTV-Mate-Apple-Silicon.dmg` for M-series Macs and `HDTV-Mate-Intel.dmg` for Intel Macs. (Apple menu → About This Mac shows which you have.)
+</td>
+</tr>
+<tr>
+<td valign="top">
 
-1. Download the DMG for your Mac and double-click it.
-2. Drag **HDTV Mate** onto the **Applications** folder, then eject the disk image.
-3. Connect the GTMedia HDTV Mate and an antenna.
-4. Open the app (see [First launch and macOS security](#6-first-launch-and-macos-security)) and scan for channels.
+### ⏺️ Record anything
+Save to your Movies folder, any folder, or the **SD card in the HDTV Mate itself**. Recordings become MP4s that play in QuickTime. Older MPEG-2 channels are converted with the Mac's hardware encoder.
 
-If no prebuilt download is available, build the app from source using the instructions below.
+</td>
+<td valign="top">
 
-## Build from source
+### 🗓️ Program guide
+A real grid guide from the stations' own listings, often days ahead. It updates on its own while you watch and while the tuner is idle.
 
-The recommended way to build the complete application is `mac-app/package.sh`.
+</td>
+</tr>
+<tr>
+<td valign="top">
 
-This script builds and assembles the tuner utility and Swift application, and bundles the supporting runtime components into `HDTV Mate.app`. It builds libusb, obtains the MPV libraries, builds the configured FFmpeg binary, downloads a private Python runtime, and performs a bundle self-test.
+### 📶 Signal details for aiming your antenna
+A large SNR gauge you can read from across the room, plus live signal, bitrate and error tiles with mini charts while you turn the antenna.
 
-**Homebrew is not required for this full packaging workflow.**
+</td>
+<td valign="top">
 
-### 1. Install Apple's command-line developer tools
+### 🎧 Languages & captions
+Choose between the station's audio tracks (English, Spanish, French, described video). Closed captions are available on ATSC 1.0, and channels start in your Mac's language.
 
-Open Terminal and run:
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### ⌨️ Made for the keyboard
+Type a channel number like `13.1` to tune it. **Space** pauses, **← →** skip, **⌘[** goes back to the last channel. Media keys and Now Playing work too.
+
+</td>
+<td valign="top">
+
+### 🍎 A real Mac app
+Native SwiftUI on Apple Silicon and Intel, with a dark cinema look, station tiles and a right-click menu on the picture. It handles sleep, unplugging the tuner and a full disk gracefully.
+
+</td>
+</tr>
+</table>
+
+<a id="screenshots"></a>
+
+## 📸 Screenshots
+
+<table>
+<tr>
+<td width="70%" align="center"><img src="docs/images/program-guide.png" alt="Program guide: channels with colored tiles down the side, shows across a timeline, the ones on now highlighted in blue with a progress line"><br><sub><b>Program guide</b>: what's on now is highlighted, double-click to watch</sub></td>
+<td width="30%" align="center"><img src="docs/images/signal-details.png" alt="Signal details panel: a green ring reading 30.7 dB SNR, Excellent, with tiles for signal level, SNR, bitrate and bit errors"><br><sub><b>Signal Details</b>: aim the antenna by the numbers</sub></td>
+</tr>
+</table>
+
+<a id="download"></a>
+
+## ⬇️ Download
+
+1. Grab the latest release from the **[Releases page](https://github.com/ALM0GI0/HDTV-Mate-macOS/releases/latest)**:
+
+   | Your Mac | Download |
+   |---|---|
+   | Apple Silicon (M1, M2, M3, M4…) | `HDTV-Mate-Apple-Silicon.dmg` |
+   | Intel | `HDTV-Mate-Intel.dmg` |
+
+   Not sure which one you have? Apple menu → **About This Mac**: "Chip: Apple M…" means Apple Silicon.
+
+2. Open the DMG and drag **HDTV Mate** onto **Applications**.
+3. Plug in the HDTV Mate and an antenna, open the app and click **Scan**.
+
+> [!NOTE]
+> **First launch:** the app isn't notarized by Apple, so macOS blocks it the first time. Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway** (on macOS 13 and 14 you can also Control-click the app and choose **Open**).
+
+> [!TIP]
+> **Sound on NextGen TV channels:** ATSC 3.0 uses Dolby AC-4 audio, which macOS can't decode. Install the open-source decoder once from **Settings → Tuner → Install AC-4 Decoder** (needs Apple's command line tools). For slightly better ATSC 3.0 reception, you can also import the stock firmware from GTMEDIA's Android app there.
+
+### Requirements
+
+- A **GTMedia (Zenview) HDTV Mate** USB tuner and an antenna for your local stations
+- **macOS 13 Ventura** or newer, on Apple Silicon or Intel
+
+## 🧭 How it works
+
+```mermaid
+flowchart LR
+    A["📡 Antenna"] --> B["HDTV Mate<br/>USB tuner"]
+    B -->|libusb| C["hdtvmate driver<br/>(C, no kernel extension)"]
+    C -->|"ATSC 1.0<br/>MPEG-TS"| E["mpv player"]
+    C -->|"ATSC 3.0<br/>IP packets"| D["atsc3play<br/>ROUTE/DASH → TS"]
+    D --> E
+    E --> F["🖥️ HDTV Mate app<br/>(SwiftUI)"]
+```
+
+The `hdtvmate` driver talks to the stick directly over USB (ITE IT930x bridge, Sony CXD2878 demodulator). ATSC 1.0 arrives as an MPEG transport stream. ATSC 3.0 arrives as IP packets, which `atsc3play` assembles from ROUTE/DASH into a stream the player understands, decoding AC-4 audio along the way. The app plays it with libmpv and handles everything else: guide, recording, pause buffer and signal monitoring.
+
+<a id="build"></a>
+
+## 🛠️ Build from source
+
+<details>
+<summary><b>Build the complete app</b> (no Homebrew needed)</summary>
+
+<br>
+
+You need Apple's command line tools and an internet connection for the first build.
 
 ```bash
 xcode-select --install
-```
-
-If the Command Line Tools are already installed, macOS will tell you. When installation is complete, verify the tools:
-
-```bash
-xcode-select -p
-swift --version
-clang --version
-git --version
-```
-
-The Swift package manifest uses Swift tools version 5.9.
-
-### 2. Clone the repository
-
-```bash
 git clone https://github.com/ALM0GI0/HDTV-Mate-macOS.git
-cd HDTV-Mate-macOS
-```
-
-### 3. Build the complete application
-
-Change into the app directory:
-
-```bash
-cd mac-app
-```
-
-For a personal build, run:
-
-```bash
+cd HDTV-Mate-macOS/mac-app
 bash package.sh
 ```
 
-The script automatically detects the current Mac's CPU architecture and builds for that architecture.
+`package.sh` builds for the Mac it runs on. It fetches and builds libusb, the mpv libraries (from IINA's release), a small FFmpeg with the AC-4 decoder and a private Python, all at pinned, checksum-verified versions. It then assembles and self-tests `dist/HDTV Mate.app` and zips it. Later builds reuse the cached parts in `mac-app/.build/`.
 
-For an Intel Mac, `uname -m` should report `x86_64`; the output archive will be:
+| Command | Result |
+|---|---|
+| `bash package.sh` | Personal build: includes the stock HDTV Mate firmware (if present) and the AC-4 decoder |
+| `PUBLIC=1 bash package.sh` | Shareable build: generic IT9303 firmware; users install the AC-4 decoder from Settings |
+| `APP_VERSION=0.4.0 bash package.sh` | Stamps a version number into the app |
 
-```text
-dist/HDTV-Mate-Intel.zip
-```
+Install it with `ditto "dist/HDTV Mate.app" "/Applications/HDTV Mate.app"`, or drag it into Applications.
 
-The completed application will be:
+> [!IMPORTANT]
+> Check that you have the right to redistribute vendor firmware before sharing a build made without `PUBLIC=1`.
 
-```text
-dist/HDTV Mate.app
-```
+</details>
 
-The first build downloads source code and binary dependencies from their upstream projects and compiles several components. Keep an internet connection available until the script finishes.
+<details>
+<summary><b>Build only the command-line driver</b></summary>
 
-### 4. Build a shareable package
-
-For a package intended to be shared with other people, use:
-
-```bash
-PUBLIC=1 bash package.sh
-```
-
-`PUBLIC=1` tells the packaging script to use the generic IT9303 firmware rather than the stock HDTV Mate firmware, and not to bundle the AC-4-enabled FFmpeg binary. The app can offer the AC-4 setup separately.
-
-The default personal build may bundle `driver/dvb-usb-hdtvmate.fw` when that file is present, as well as an AC-4-enabled FFmpeg binary. Check that you have the right to redistribute any vendor firmware or other third-party materials before sharing a package built without `PUBLIC=1`.
-
-### Automatic release builds (GitHub Actions)
-
-`.github/workflows/release.yml` runs the shareable build (`PUBLIC=1`) on GitHub's Intel and Apple Silicon Mac runners. To publish a release, push a version tag:
-
-```bash
-git tag v0.2
-git push origin v0.2
-```
-
-Both builds run (about 15 minutes the first time, less once their dependencies are cached), and a release named after the tag appears on the Releases page with both DMGs attached. To build without releasing, open the **Actions** tab, choose **Build and release**, and click **Run workflow**; the DMGs are attached to that run.
-
-### 5. Install the built app
-
-After the build succeeds, install the app in your personal Applications folder:
-
-```bash
-mkdir -p "$HOME/Applications"
-ditto "dist/HDTV Mate.app" "$HOME/Applications/HDTV Mate.app"
-```
-
-You can also drag `dist/HDTV Mate.app` into `/Applications` in Finder.
-
-Connect the GTMedia HDTV Mate and antenna, then open **HDTV Mate**. Use the app's channel-scan control to search for available broadcasts.
-
-### 6. First launch and macOS security
-
-The packaging script applies an ad-hoc code signature. It does not Developer ID sign or notarize the application by default. On another Mac, Gatekeeper therefore blocks the first launch:
-
-1. Open **HDTV Mate** from Applications. macOS says it can't be opened; click **Done**.
-2. Open **System Settings → Privacy & Security** and scroll down to **Security**.
-3. Click **Open Anyway** next to the HDTV Mate message (it appears for about an hour after the blocked launch), then confirm.
-
-On macOS 13 and 14 you can instead Control-click the app in Applications, choose **Open**, and confirm.
-
-Only bypass Gatekeeper for a build you trust and have obtained from a trusted source.
-
-## Build only the USB driver
-
-The `driver/` directory also contains a separate command-line tuner utility. This is useful for testing the hardware without launching the GUI.
-
-On macOS, install libusb with Homebrew:
+<br>
 
 ```bash
 brew install libusb
-```
-
-Then build the driver:
-
-```bash
 cd driver
 make -f Makefile.in
+./hdtvmate info      # firmware + demodulator check
+./hdtvmate scan      # find stations on RF 2–36
 ```
 
-The build produces:
+More examples are in [`driver/README.md`](driver/README.md).
 
-```text
-driver/hdtvmate
-```
+</details>
 
-Run the utility from the `driver/` directory:
+<details>
+<summary><b>Releases (GitHub Actions)</b></summary>
+
+<br>
+
+`.github/workflows/release.yml` builds the shareable app on GitHub's Intel and Apple Silicon Macs. Pushing a version tag publishes a release with both DMGs and that version's notes from `release-notes/`:
 
 ```bash
-./hdtvmate info
-./hdtvmate scan
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
-Example tuning commands are documented in [`driver/README.md`](driver/README.md).
+To build without releasing, use **Actions → Build and release → Run workflow**.
 
-**Note:** The makefile in this repository is named `Makefile.in`, not `Makefile`, so use `make -f Makefile.in` as shown above.
+</details>
 
-## Build-script notes
+<a id="troubleshooting"></a>
 
-There are two app build scripts in `mac-app/`:
+## 🩺 Troubleshooting
 
-- `package.sh` is the recommended full packaging workflow. It produces the self-contained app bundle used for normal installation and sharing.
-- `build.sh` is a smaller Swift app build that expects Homebrew and MPV development files on the build Mac. It does not assemble the full bundled tuner/runtime package. Use it for app-side development rather than creating the complete distributable app.
+<details>
+<summary><b>The tuner isn't detected</b></summary>
 
-## Troubleshooting
+Plug it straight into the Mac or a powered hub, try another port, then unplug and replug it. The app looks for USB device `23e2:2b02` and notices as soon as it appears.
+</details>
 
-### `xcode-select` or Swift tools are missing
+<details>
+<summary><b>No channels, or a channel says "No Signal"</b></summary>
 
-Install Apple's Command Line Tools:
+Check the antenna cable, then open **Signal Details** (⌥⌘I) and turn the antenna slowly while watching the SNR. ATSC 1.0 needs about 15.5 dB (19 dB or more is comfortable). Scanning again after moving the antenna can find more stations. A scan that can't finish never erases your existing channel list.
+</details>
 
-```bash
-xcode-select --install
-```
+<details>
+<summary><b>An ATSC 3.0 channel shows a lock, or has no sound</b></summary>
 
-Complete the installation, then run the build again.
+- **Lock icon:** the channel is encrypted (DRM) by the broadcaster and can't be played by any third-party app. The same station is often on ATSC 1.0; right-click it and choose **Watch on ATSC 1.0**.
+- **No sound:** install the AC-4 decoder from **Settings → Tuner**.
+- **Not supported yet:** MMTP-only services and ATSC 3.0 captions.
+</details>
 
-### The tuner is not detected
+<details>
+<summary><b>Something else went wrong</b></summary>
 
-- Confirm the USB tuner is connected securely.
-- Try another USB port or a powered USB hub.
-- Check that the device is visible to macOS.
-- Disconnect and reconnect the tuner, then relaunch the app.
+**Help → Show Log** has the details of the last channel, scan or recording. Please include it when you [report a problem](https://github.com/ALM0GI0/HDTV-Mate-macOS/issues/new), along with your macOS version, Mac type (Apple Silicon or Intel), the channel and whether it's ATSC 1.0 or 3.0.
+</details>
 
-The app monitors the HDTV Mate USB identifier `23e2:2b02`.
+## 🤝 Contributing
 
-### The build fails while downloading dependencies
+Bug reports, testing in other markets and pull requests are all welcome. The app is in `mac-app/Sources/HDTVMate`, the driver in `driver/src`, and the ATSC tools in `driver/tools`.
 
-The packaging script retrieves dependencies from upstream project releases and source repositories. Check the network connection and rerun:
+<a id="license"></a>
 
-```bash
-cd mac-app
-bash package.sh
-```
+## ⚖️ License
 
-The script caches several downloads and intermediate build products under `mac-app/.build/`, so a rerun may reuse work already completed.
-
-### ATSC 3.0 channels are found but do not play
-
-ATSC 3.0 playback is experimental and currently focuses on ROUTE/DASH services. MMTP-based playback is not implemented. DRM-protected services cannot be played. Audio and video support also depends on the codecs and broadcast configuration used by the station.
-
-## ATSC 3.0 compatibility limitations
-
-Current known limitations include:
-
-- Playback focuses on ROUTE/DASH services; MMTP-based playback is not implemented.
-- DRM-protected services cannot be played.
-- AC-4 audio requires a compatible decoder.
-- ATSC 3.0 caption support is not currently implemented in the playback pipeline.
-- Not every ATSC 3.0 service or broadcast configuration is guaranteed to work.
-
-## Project goals
-
-Potential future work includes improved ATSC 3.0 compatibility, expanded physical-layer diagnostics, more detailed PLP and signaling inspection, broader audio support, native Apple Silicon validation, and exploration of iPadOS compatibility.
-
-## Contributing and bug reports
-
-Testing, bug reports, and contributions are welcome.
-
-When reporting an issue, include:
-
-- macOS version.
-- Mac architecture (`x86_64` or `arm64`).
-- Whether the app was built with `package.sh` or `PUBLIC=1 bash package.sh`.
-- GTMedia HDTV Mate hardware details.
-- Whether the issue concerns ATSC 1.0 or ATSC 3.0.
-- Relevant application logs and the affected broadcast channel.
-
-## Disclaimer
-
-HDTV Mate is an independent, experimental project. It is not affiliated with, endorsed by, or officially supported by GTMedia.
-
-Reception and playback depend on the tuner, firmware, antenna, local broadcast conditions, service configuration, and available decoders.
-
-## Licensing
-
-HDTV Mate is open source. Most of it is under the **MIT License**, but the low-level tuner driver is derived from Linux GPL code and stays under the GPL.
+HDTV Mate is open source: **MIT** for the app, the **GPL** for the tuner driver it builds on.
 
 | Part | License |
 |---|---|
-| The macOS app (`mac-app/`), the Python tools (`driver/tools/`), build scripts, the GitHub workflow and documentation | **MIT**: see [`LICENSE`](LICENSE). Use, change, share or sell it however you like; just keep the copyright notice. |
-| The tuner driver: `driver/src/`, `driver/vendor/` and `driver/shim/` | **GPL-2.0-only**: see [`driver/LICENSE`](driver/LICENSE). It is derived from the [cxd28xx](https://github.com/koreapyj/cxd28xx) Linux driver, so it can't be relicensed. You may reuse and change it, but if you share it (or a program built from it), you must share its source under the GPL too. `driver/shim/dvb_frontend_uapi.h` is a Linux kernel header under its own LGPL-2.1+ notice. |
-| `driver/dvb-usb-it9303-01.fw` | ITE's IT9303 firmware from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware), redistributed under its own license there. |
-| `driver/dvb-usb-hdtvmate.fw` | Firmware extracted from GTMEDIA's Android app. It belongs to its owners and is **not** covered by the MIT license. Release builds don't include it. |
+| The macOS app (`mac-app/`), the Python tools (`driver/tools/`), build scripts, workflow and docs | **MIT**: see [`LICENSE`](LICENSE). Use, change, share or sell it; just keep the copyright notice. |
+| The tuner driver (`driver/src/`, `driver/vendor/`, `driver/shim/`) | **GPL-2.0-only**: see [`driver/LICENSE`](driver/LICENSE). Derived from the [cxd28xx](https://github.com/koreapyj/cxd28xx) Linux driver. `driver/shim/dvb_frontend_uapi.h` is a Linux kernel header under its own LGPL-2.1+ notice. |
+| `driver/dvb-usb-it9303-01.fw` | ITE's IT9303 firmware from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware), under its own license there. |
+| `driver/dvb-usb-hdtvmate.fw` | Firmware from GTMEDIA's Android app. It belongs to its owners and is **not** covered by the MIT license. Release builds don't include it. |
 
-### Released apps
+The released app also bundles the mpv libraries (from [IINA](https://iina.io), GPL), FFmpeg (LGPL), a Python runtime from [python-build-standalone](https://github.com/astral-sh/python-build-standalone) (PSF) and libusb (LGPL-2.1). Because of the GPL parts, anyone redistributing the app must keep its source available, as this repository does.
 
-The downloadable app bundles the GPL driver plus third-party components, each under its own license: the mpv player libraries (from [IINA](https://iina.io)'s release, GPL), FFmpeg (LGPL), a Python runtime from [python-build-standalone](https://github.com/astral-sh/python-build-standalone) (PSF license) and libusb (LGPL-2.1). Because of the GPL parts, anyone who redistributes the app must keep its source available, which this repository does.
+<br>
+
+<div align="center">
+<sub>HDTV Mate is an independent project, not affiliated with or endorsed by GTMedia. Reception depends on your antenna, location and the stations' broadcast settings.</sub>
+</div>
