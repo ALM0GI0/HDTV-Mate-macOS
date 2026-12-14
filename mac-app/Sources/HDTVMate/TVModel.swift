@@ -187,9 +187,16 @@ struct Transport: Equatable {
     var canSkipForward = false
 }
 
+/// The on-screen log. Separate from TVModel because it changes several times a second
+/// while a channel plays; only the Log window watches it.
+final class LogStore: ObservableObject {
+    @Published var lines: [String] = []
+}
+
 final class TVModel: ObservableObject {
     static let shared = TVModel()
     let live = LiveInfo()
+    let logStore = LogStore()
     private let power = PowerAssertions()
     private var nowPlaying: NowPlaying?
 
@@ -205,8 +212,10 @@ final class TVModel: ObservableObject {
         get { live.history }
         set { live.history = newValue }
     }
-    @Published var log: [String] = []
-    @Published var status = "Pick a channel"
+    var log: [String] { logStore.lines }
+    /// What the pipeline is doing, for the log and the test hook (not shown live: it
+    /// changes every second, and publishing it would redraw the whole window).
+    var status = "Pick a channel"
     @Published var videoStarted = false
     @Published var scanning = false
     @Published var scanMessage = ""
@@ -278,6 +287,7 @@ final class TVModel: ObservableObject {
     @Published var recordSpace: RecordSpace?
     private var recordTimer: Timer?
     private var recordingPartStart: Date?
+    private var recordingPart = 1
     private var recordingIsHEVC = false
     private var recordingIsMPEG2 = false
     /// MPEG-2 (most ATSC 1.0 stations): macOS can't decode it, so re-encode the video to H.264.
@@ -410,7 +420,7 @@ final class TVModel: ObservableObject {
         timeshiftMinutes = ud.object(forKey: "timeshiftMinutes") as? Int ?? 30
         player.configureTimeshift(minutes: timeshiftMinutes, dir: TVModel.timeshiftDir)
         player.set("volume", String(Int(volume)))
-        clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        clock = TVModel.commonTimer(30) { [weak self] in
             self?.now = Date()
             self?.maybeRefreshGuide()
         }
@@ -439,9 +449,7 @@ final class TVModel: ObservableObject {
         tunerMonitor.start()
         watchVolumes()
         refreshTunerCard()
-        infoTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.refreshPlayerState()
-        }
+        infoTimer = TVModel.commonTimer(0.5) { [weak self] in self?.refreshPlayerState() }
         nowPlaying = NowPlaying(tv: self)
     }
 
@@ -461,10 +469,12 @@ final class TVModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(timeshiftMinutes, forKey: "timeshiftMinutes")
             player.configureTimeshift(minutes: timeshiftMinutes, dir: TVModel.timeshiftDir)
-            if timeshiftMinutes == 0 && transport.paused { player.set("pause", "no") }
             if playing != nil { showNotice("The new pause buffer takes effect when you change channels.") }
         }
     }
+    /// The pause buffer the current channel was opened with (a Settings change applies
+    /// from the next channel, so checks must use this, not `timeshiftMinutes`).
+    private(set) var activeTimeshiftMinutes = 0
     /// Where the last skip was aimed, so quick repeated presses add up.
     private var seekTarget: (time: Double, at: Date)?
     private var warnedBufferFull = false
@@ -481,12 +491,12 @@ final class TVModel: ObservableObject {
             ts = Timeshift(start: min(start, pos), end: max(end, pos), pos: pos, paused: paused)
         }
         if ts != timeshift { timeshift = ts }
-        let tr = Transport(available: ts != nil && timeshiftMinutes > 0, paused: paused,
+        let tr = Transport(available: ts != nil && activeTimeshiftMinutes > 0, paused: paused,
                            atLive: ts?.atLive ?? !paused, canSkipForward: ts.map { !$0.atLive && $0.behind >= 2 } ?? false)
         if tr != transport { transport = tr }
         // Paused so long the buffer is nearly full: mpv would stop reading and the live
         // stream would be cut. Play on from where you are instead.
-        if paused, let t = ts, timeshiftMinutes > 0, t.behind > Double(timeshiftMinutes * 60) - 45 {
+        if paused, let t = ts, activeTimeshiftMinutes > 0, t.behind > Double(activeTimeshiftMinutes * 60) - 45 {
             if !warnedBufferFull {
                 warnedBufferFull = true
                 player.set("pause", "no")
@@ -498,13 +508,31 @@ final class TVModel: ObservableObject {
         power.update(watching: playing != nil && !paused, working: recordingURL != nil || convertingCount > 0)
     }
 
-    var canTimeshift: Bool { playing != nil && videoStarted && timeshiftMinutes > 0 }
+    /// The chosen pause buffer, shortened if the disk is too full to hold it (it can use
+    /// up to `TVModel.timeshiftBytesPerMinute` per minute, twice over while paused).
+    private func timeshiftMinutesThatFit() -> Int {
+        guard timeshiftMinutes > 0 else { return 0 }
+        let dir = URL(fileURLWithPath: TVModel.timeshiftDir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let free = TunerCard.freeBytes(at: dir) else { return timeshiftMinutes }
+        let spare = free - 3_000_000_000                               // leave the Mac some room
+        let fits = Int(spare / (2 * TVModel.timeshiftBytesPerMinute))
+        if fits >= timeshiftMinutes { return timeshiftMinutes }
+        let m = max(0, fits / 5 * 5)
+        appendLog("[app] only room for \(m) min of pause buffer (free \(free / 1_000_000) MB)")
+        return m
+    }
+    static let timeshiftBytesPerMinute: Int64 = 60 * 2_500_000
+
+    var canTimeshift: Bool { playing != nil && videoStarted && activeTimeshiftMinutes > 0 }
 
     func togglePause() {
         guard playing != nil, videoStarted else { return }
         let paused = transport.paused
-        if !paused && timeshiftMinutes == 0 {
-            showNotice("Turn on Pause & Rewind in Settings to pause live TV.", action: ("Settings…", { TVModel.openSettings() }))
+        if !paused && activeTimeshiftMinutes == 0 {
+            showNotice(timeshiftMinutes == 0 ? "Turn on Pause & Rewind in Settings to pause live TV."
+                                             : "Pause & Rewind starts working when you change channels.",
+                       action: timeshiftMinutes == 0 ? ("Settings…", { TVModel.openSettings() }) : nil)
             return
         }
         player.set("pause", paused ? "no" : "yes")
@@ -639,7 +667,7 @@ final class TVModel: ObservableObject {
         guideRefreshing = true
         guideMessage = "Updating guide…"
         let cmd = "cd \(shq(effectiveDriver)) && python3 tools/guide.py refresh"
-        resetLog("$ " + cmd)
+        appendLog("—— guide update: $ " + cmd)
         job = Job.spawn(cmd, env: env,
                         onLine: { [weak self] l in
                             guard let self = self else { return }
@@ -654,12 +682,18 @@ final class TVModel: ObservableObject {
 
     func loadChannels() {
         let url = URL(fileURLWithPath: dataPath).appendingPathComponent("channels.json")
-        guard let data = try? Data(contentsOf: url),
-              let list = try? JSONDecoder().decode([Channel].self, from: data) else {
-            channels = []
+        guard let data = try? Data(contentsOf: url) else { channels = []; return }
+        if let list = try? JSONDecoder().decode([Channel].self, from: data) {
+            channels = list
             return
         }
-        channels = list
+        // Damaged or from a newer version: keep every entry that still reads.
+        let raw = (try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]) ?? []
+        let decoder = JSONDecoder()
+        channels = raw.compactMap { item in
+            (try? JSONSerialization.data(withJSONObject: item)).flatMap { try? decoder.decode(Channel.self, from: $0) }
+        }
+        appendLog("[app] channels.json: read \(channels.count) of \(raw.count) channels")
     }
 
     // MARK: channel list helpers
@@ -703,6 +737,7 @@ final class TVModel: ObservableObject {
         return (stats.snr ?? 99) < 15.5
     }
     private var segmentsLostAt: Date?
+    private var autoRetunes: [Date] = []
     private var berBadCount = 0
 
     func step(_ delta: Int) {
@@ -795,6 +830,8 @@ final class TVModel: ObservableObject {
         guard let ch = playing, t.id != audioTrackID else { return }
         if ch.isATSC3 {
             // One audio track is decoded at a time, so a different one means restarting the stream.
+            if recordingURL != nil, !confirmStopRecording("Changing the audio track") { return }
+            stopRecording()
             pickedTSI[ch.id] = t.id
             preferredAudioLang = t.role.lowercased() == "main" ? "" : t.lang
             audioTrackID = t.id
@@ -850,7 +887,7 @@ final class TVModel: ObservableObject {
     func resumeIfNeeded() {
         guard !didResume else { return }
         didResume = true
-        guard resumeOnLaunch, driverOK,
+        guard resumeOnLaunch, driverOK, tunerConnected,
               let id = UserDefaults.standard.string(forKey: "lastChannel"),
               let ch = channels.first(where: { $0.id == id }) else { return }
         play(ch)
@@ -865,8 +902,7 @@ final class TVModel: ObservableObject {
         }
         if ch.isDRM { explainDRM(ch); return }
         if !force, playing?.id == ch.id { return }
-        if recordingURL != nil,
-           !confirmStopRecording(force && playing?.id == ch.id ? "Changing the audio track" : "Changing the channel") { return }
+        if recordingURL != nil, !confirmStopRecording("Changing the channel") { return }
         failure = nil
         failedChannel = nil
         noAudioDecoder = false
@@ -902,7 +938,7 @@ final class TVModel: ObservableObject {
         guard playing?.id == ch.id else { return }
         userStopped = false
         var fds: [Int32] = [0, 0]
-        guard pipe(&fds) == 0 else { status = "Couldn't create a pipe for the video."; return }
+        guard pipe(&fds) == 0 else { failStart(ch, "Couldn't open a pipe for the video."); return }
         _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
         let d = shq(effectiveDriver)
         lastError = nil
@@ -922,28 +958,47 @@ final class TVModel: ObservableObject {
         player.set("sub-visibility", captionsOn && !ch.isATSC3 ? "yes" : "no")
         player.set("pause", "no")
         timeshift = nil
+        activeTimeshiftMinutes = timeshiftMinutesThatFit()
+        player.configureTimeshift(minutes: activeTimeshiftMinutes, dir: TVModel.timeshiftDir)
         job = Job.spawn(cmd, env: env, stdoutFD: fds[1],
                         onLine: { [weak self] l in self?.handleLine(l) },
                         onExit: { [weak self] s in self?.jobExited(s) })
         close(fds[1])
         if job == nil {
             close(fds[0])
-            status = "Couldn't start the tuner."
+            failStart(ch, "Couldn't start the tuner.")
             return
         }
         // The tap forwards the stream to mpv and copies it to a file while recording.
         guard let t = StreamTap(input: fds[0]) else {
             close(fds[0])
-            status = "Couldn't create a pipe for the video."
+            userStopped = true
             job?.terminate()
+            failStart(ch, "Couldn't open a pipe for the video.")
             return
         }
         tap = t
         player.load("fdclose://\(t.playerFD)")
     }
 
+    /// Playback couldn't start: show why, with Try Again.
+    private func failStart(_ ch: Channel, _ why: String) {
+        appendLog("[app] " + why)
+        player.stop()
+        playing = nil
+        videoStarted = false
+        failedChannel = ch
+        failure = why
+        status = why
+    }
+
     func stop() {
         if recordingURL != nil, !confirmStopRecording("Stopping playback") { return }
+        stopPlayback()
+    }
+
+    /// Stop the channel without asking about a recording (the caller already did).
+    private func stopPlayback() {
         failure = nil
         failedChannel = nil
         userStopped = true
@@ -1001,13 +1056,24 @@ final class TVModel: ObservableObject {
             return
         }
         if let ch = playing, !userStopped {
+            // atsc3play exits 3 when segments stop arriving and 4 when the station changed its
+            // stream layout: tune again (a few times at most), as you would with a remote.
+            if ch.isATSC3, code == 3 || code == 4, lastError == nil, tunerConnected {
+                autoRetunes = autoRetunes.filter { Date().timeIntervalSince($0) < 120 }
+                if autoRetunes.count < 3 {
+                    autoRetunes.append(Date())
+                    stopRecording()
+                    showNotice(code == 4 ? "The station changed its stream. Retuning…" : "The picture stalled. Retuning…")
+                    playing = nil
+                    play(ch, force: true)
+                    return
+                }
+            }
             stopRecording()
             player.stop()
             playing = nil
             videoStarted = false
             failedChannel = ch
-            // exit 4: the driver noticed the tuner went away (unplugged, or lost power)
-            if code == 4 { lastError = "The HDTV Mate was unplugged. Plug it back in and pick a channel." }
             failure = lastError ?? "The tuner stopped unexpectedly."
             status = failure ?? ""
         }
@@ -1028,7 +1094,7 @@ final class TVModel: ObservableObject {
 
     private func resetLog(_ first: String) {
         logBuf = [first]
-        log = logBuf
+        logStore.lines = logBuf
         let path = (dataPath as NSString).appendingPathComponent("app.log")
         FileManager.default.createFile(atPath: path, contents: nil)
         logFile = FileHandle(forWritingAtPath: path)
@@ -1044,7 +1110,7 @@ final class TVModel: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self = self else { return }
                 self.logFlushPending = false
-                self.log = self.logBuf
+                self.logStore.lines = self.logBuf
             }
         }
     }
@@ -1071,7 +1137,9 @@ final class TVModel: ObservableObject {
         if line.hasPrefix("[atsc3] track ") && line.hasSuffix("lost") {
             segmentsLostAt = Date()
         }
-        if line.contains("not found. Is the stick plugged in") {
+        if line.contains("[usb] HDTV Mate disconnected") {
+            lastError = "The HDTV Mate was unplugged. Plug it back in and pick a channel."
+        } else if line.contains("not found. Is the stick plugged in") {
             lastError = "The HDTV Mate wasn't found. Plug it in and try again."
         } else if line.contains("cannot open firmware") {
             lastError = "The tuner firmware is missing."
@@ -1136,7 +1204,7 @@ final class TVModel: ObservableObject {
             if self.job == nil { self.scanning = false; self.scanMessage = "Couldn't start the scan." }
         }
         if job != nil {
-            stop()
+            stopPlayback()
             queued = begin
         } else {
             begin()
@@ -1174,7 +1242,7 @@ final class TVModel: ObservableObject {
         guard !setupBusy else { return }
         setupBusy = true
         setupMessage = message
-        resetLog("$ " + command)
+        appendLog("—— setup: $ " + command)
         setupJob = Job.spawn("cd \(shq(effectiveDriver)) && " + command, env: env,
                              onLine: { [weak self] l in
                                  self?.appendLog(l)
@@ -1223,11 +1291,12 @@ final class TVModel: ObservableObject {
             showNotice(recordPlace == .tunerCard ? "No SD card in the HDTV Mate. Recording to Movies instead."
                                                  : "Recording folder not found. Recording to Movies instead.", kind: .warning)
         }
+        recordingPart = 1
         guard startRecording(in: dir, suffix: "") else { return }
         recordingStart = Date()
         warnedLowSpace = false
         recordTimer?.invalidate()
-        recordTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.checkRecordingSpace() }
+        recordTimer = TVModel.commonTimer(5) { [weak self] in self?.checkRecordingSpace() }
         checkRecordingSpace()
     }
 
@@ -1250,14 +1319,15 @@ final class TVModel: ObservableObject {
             showNotice("Recording needs the stream to be running. Try again in a moment.")
             return false
         }
+        let used: URL
         do {
-            try tap.startRecording(to: url.path)
+            used = URL(fileURLWithPath: try tap.startRecording(to: url.path))
         } catch {
             showNotice("Can't record to \(dir.lastPathComponent): \(error.localizedDescription)", kind: .error)
             return false
         }
-        appendLog("[app] recording to \(url.path)")
-        recordingURL = url
+        appendLog("[app] recording to \(used.path)")
+        recordingURL = used
         recordingIsHEVC = ch.isATSC3
         recordingIsMPEG2 = !ch.isATSC3 && player.infoSnapshot()["video-format"] == "mpeg2video"
         recordingPartStart = Date()
@@ -1386,6 +1456,17 @@ final class TVModel: ObservableObject {
             showNotice("Recording stopped: the stream stopped arriving.", kind: .error)
             return
         }
+        if size > 3_900_000_000, TVModel.isFAT(dir) {
+            recordingPart += 1
+            let current = url
+            finishPart(current)
+            if startRecording(in: dir, suffix: " (part \(recordingPart))") {
+                appendLog("[app] FAT card: continued in part \(recordingPart)")
+            } else {
+                endRecordingState()
+            }
+            return
+        }
         guard let free = TunerCard.freeBytes(at: dir) else { recordSpace = nil; return }
         let rate: Double? = secs > 8 && size > 0 ? Double(size) / secs : nil
         let onCard = tunerCardURL.map { url.path.hasPrefix($0.path + "/") } ?? false
@@ -1402,6 +1483,14 @@ final class TVModel: ObservableObject {
             warnedLowSpace = true
             showNotice("\(onCard ? "SD card" : "Disk") almost full: about \(Int(left / 60)) min of recording left.", kind: .warning)
         }
+    }
+
+    /// FAT (FAT32/FAT16) volumes can't hold a file of 4 GB or more.
+    static func isFAT(_ url: URL) -> Bool {
+        var st = statfs()
+        guard statfs(url.path, &st) == 0 else { return false }
+        let name = withUnsafeBytes(of: st.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return name == "msdos"
     }
 
     // MARK: the tuner's SD card
@@ -1442,6 +1531,14 @@ final class TVModel: ObservableObject {
                 if name == NSWorkspace.didUnmountNotification { self.refreshTunerCard() }
             }
         }
+    }
+
+    /// A repeating timer that also fires while a menu is open or an alert is up (the
+    /// default mode pauses then, which would stall the pause-buffer guard and recording checks).
+    static func commonTimer(_ interval: TimeInterval, _ fire: @escaping () -> Void) -> Timer {
+        let t = Timer(timeInterval: interval, repeats: true) { _ in fire() }
+        RunLoop.main.add(t, forMode: .common)
+        return t
     }
 
     private func shq(_ s: String) -> String {

@@ -8,6 +8,8 @@ final class Job {
 
     private init(pid: pid_t) { self.pid = pid }
 
+    /// Runs `command` with bash. `onExit` gets the exit code of the pipeline (its last
+    /// command), or 128 + the signal number if it was killed.
     static func spawn(_ command: String, env: [String: String], stdoutFD: Int32? = nil,
                       onLine: @escaping (String) -> Void,
                       onExit: @escaping (Int32) -> Void) -> Job? {
@@ -29,7 +31,9 @@ final class Job {
 
         var attr: posix_spawnattr_t? = nil
         posix_spawnattr_init(&attr)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        // CLOEXEC_DEFAULT: the child gets only stdin/stdout/stderr, never the app's other
+        // open files (other jobs' pipes, the log, recordings), even ones that outlive the app.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
         posix_spawnattr_setpgroup(&attr, 0)
 
         let argStrings: [String] = ["/bin/bash", "-c", command]
@@ -75,8 +79,9 @@ final class Job {
             }
             close(fd)
             var status: Int32 = 0
-            waitpid(childPid, &status, 0)
-            DispatchQueue.main.async { onExit(status) }
+            while waitpid(childPid, &status, 0) < 0 && errno == EINTR {}
+            let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+            DispatchQueue.main.async { onExit(code) }
         }
         return job
     }

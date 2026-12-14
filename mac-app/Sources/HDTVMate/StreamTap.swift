@@ -17,17 +17,11 @@ final class StreamTap {
     private let input: Int32
     private let toPlayer: Int32
     private let lock = NSLock()
-    private let fileQueue = DispatchQueue(label: "hdtvmate.record.write")
     private let playerQueue = DispatchQueue(label: "hdtvmate.player.write", qos: .userInteractive)
-    private var file: Int32 = -1
-    private var aligned = false
-    private var written: Int64 = 0
-    private var backlog: Int = 0
+    private var writer: RecordingWriter?
     private var playerBacklog: Int = 0
     private var playerGone = false
-    private var failure: String?
     private var droppedForPlayer: Int64 = 0
-    private static let maxBacklog = 64 << 20
     private static let maxPlayerBacklog = 48 << 20
 
     /// Takes ownership of `input` (the pipeline's read end). Nil if a pipe can't be made.
@@ -67,7 +61,7 @@ final class StreamTap {
 
     private var isRecording: Bool {
         lock.lock(); defer { lock.unlock() }
-        return file >= 0
+        return writer != nil
     }
 
     private var isPlayerGone: Bool {
@@ -106,27 +100,119 @@ final class StreamTap {
         }
     }
 
-    /// Queue `n` bytes for the recording file, starting at a TS packet boundary.
+    /// Hand `n` bytes to the current recording, if any.
     private func record(_ buf: UnsafeMutablePointer<UInt8>, _ n: Int) {
         lock.lock()
+        let w = writer
+        lock.unlock()
+        w?.append(buf, n)
+    }
+
+    /// Start writing the stream to a new file at `path`. Never overwrites: if the name is
+    /// taken, " 2", " 3"… is added before the extension. Returns the path actually used.
+    @discardableResult
+    func startRecording(to path: String) throws -> String {
+        let w = try RecordingWriter(uniquePath: path)
+        lock.lock()
+        let old = writer
+        writer = w
+        lock.unlock()
+        old?.close(done: nil)
+        return w.path
+    }
+
+    /// Stop writing; `done` runs on the main queue once every queued byte is on disk.
+    func stopRecording(done: (() -> Void)? = nil) {
+        lock.lock()
+        let w = writer
+        writer = nil
+        lock.unlock()
+        if let w = w { w.close(done: done) } else if let done = done { DispatchQueue.main.async(execute: done) }
+    }
+
+    /// Stop writing and wait (at most `timeout` seconds) until the file is complete.
+    /// Used when the app quits, so a card that hangs can't keep the app from quitting.
+    func stopRecordingNow(timeout: Double = 5) {
+        lock.lock()
+        let w = writer
+        writer = nil
+        lock.unlock()
+        w?.closeNow(timeout: timeout)
+    }
+
+    /// Bytes written to the current recording, and why it failed if it did.
+    var status: (bytes: Int64, failure: String?) {
+        lock.lock()
+        let w = writer
+        lock.unlock()
+        return w?.status ?? (0, nil)
+    }
+
+    /// Bytes the player didn't take (it stopped reading), for the log.
+    var playerDropped: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return droppedForPlayer
+    }
+}
+
+/// One recording file with its own queue, backlog and error, so a slow or removed card
+/// can't affect the next file (e.g. the Movies file a recording continues in). The first
+/// byte written is the start of a TS packet.
+final class RecordingWriter {
+    let path: String
+    private let fd: Int32
+    private let queue = DispatchQueue(label: "hdtvmate.record.write")
+    private let lock = NSLock()
+    private var aligned = false
+    private var closed = false
+    private var written: Int64 = 0
+    private var backlog: Int = 0
+    private var failure: String?
+    private static let maxBacklog = 64 << 20
+
+    /// Creates the file, adding " 2", " 3"… to the name if it already exists.
+    init(uniquePath: String) throws {
+        let url = URL(fileURLWithPath: uniquePath)
+        let base = url.deletingPathExtension().path
+        let ext = url.pathExtension
+        var candidate = uniquePath
+        var n = 1
+        var opened: Int32 = -1
+        while true {
+            opened = open(candidate, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+            if opened >= 0 { break }
+            if errno != EEXIST || n >= 99 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                              userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(errno))])
+            }
+            n += 1
+            candidate = "\(base) \(n)" + (ext.isEmpty ? "" : ".\(ext)")
+        }
+        fd = opened
+        path = candidate
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    }
+
+    func append(_ buf: UnsafeMutablePointer<UInt8>, _ n: Int) {
+        lock.lock()
         defer { lock.unlock() }
-        guard file >= 0, failure == nil else { return }
+        guard !closed, failure == nil else { return }
         var start = 0
         if !aligned {
-            guard let s = StreamTap.syncOffset(buf, n) else { return }
+            guard let s = RecordingWriter.syncOffset(buf, n) else { return }
             start = s
             aligned = true
         }
         let count = n - start
         guard count > 0 else { return }
-        if backlog + count > StreamTap.maxBacklog {
+        if backlog + count > RecordingWriter.maxBacklog {
             failure = "the drive can't keep up"
             return
         }
         backlog += count
         let data = Data(bytes: buf + start, count: count)
-        let fd = file
-        fileQueue.async { [weak self] in
+        let fd = self.fd
+        queue.async { [self] in
             let ok: Bool = data.withUnsafeBytes { raw -> Bool in
                 var off = 0
                 while off < raw.count {
@@ -137,14 +223,37 @@ final class StreamTap {
                 }
                 return true
             }
-            guard let self = self else { return }
             let err: String? = ok ? nil : String(cString: strerror(errno))
-            self.lock.lock()
-            self.backlog -= data.count
-            if ok { if self.file == fd { self.written += Int64(data.count) } }
-            else if self.file == fd && self.failure == nil { self.failure = err ?? "write failed" }
-            self.lock.unlock()
+            lock.lock()
+            backlog -= data.count
+            if ok { written += Int64(data.count) } else if failure == nil { failure = err ?? "write failed" }
+            lock.unlock()
         }
+    }
+
+    var status: (bytes: Int64, failure: String?) {
+        lock.lock(); defer { lock.unlock() }
+        return (written, failure)
+    }
+
+    /// Finish the file after everything queued, then run `done` on the main queue.
+    func close(done: (() -> Void)?) {
+        lock.lock(); closed = true; lock.unlock()
+        let fd = self.fd
+        queue.async {
+            fsync(fd)
+            Darwin.close(fd)
+            if let done = done { DispatchQueue.main.async(execute: done) }
+        }
+    }
+
+    /// Finish the file, waiting at most `timeout` seconds.
+    func closeNow(timeout: Double) {
+        lock.lock(); closed = true; lock.unlock()
+        let fd = self.fd
+        let sem = DispatchSemaphore(value: 0)
+        queue.async { fsync(fd); Darwin.close(fd); sem.signal() }
+        _ = sem.wait(timeout: .now() + timeout)
     }
 
     /// First offset where three TS packets in a row start with the 0x47 sync byte.
@@ -155,58 +264,5 @@ final class StreamTap {
             i += 1
         }
         return nil
-    }
-
-    /// Start writing the stream to `path` (replacing any file there). Throws on open failure.
-    func startRecording(to path: String) throws {
-        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
-                          userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(errno))])
-        }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        lock.lock()
-        let old = file
-        file = fd
-        aligned = false
-        written = 0
-        failure = nil
-        lock.unlock()
-        if old >= 0 { fileQueue.async { close(old) } }
-    }
-
-    /// Stop writing; `done` runs on the main queue once every queued byte is on disk.
-    func stopRecording(done: (() -> Void)? = nil) {
-        lock.lock()
-        let fd = file
-        file = -1
-        lock.unlock()
-        fileQueue.async {
-            if fd >= 0 { fsync(fd); close(fd) }
-            if let done = done { DispatchQueue.main.async(execute: done) }
-        }
-    }
-
-    /// Stop writing and wait until the file is complete (used when the app quits).
-    func stopRecordingNow() {
-        lock.lock()
-        let fd = file
-        file = -1
-        lock.unlock()
-        fileQueue.sync {
-            if fd >= 0 { fsync(fd); close(fd) }
-        }
-    }
-
-    /// Bytes written to the current recording, and why it failed if it did.
-    var status: (bytes: Int64, failure: String?) {
-        lock.lock(); defer { lock.unlock() }
-        return (written, failure)
-    }
-
-    /// Bytes the player didn't take (it stopped reading), for the log.
-    var playerDropped: Int64 {
-        lock.lock(); defer { lock.unlock() }
-        return droppedForPlayer
     }
 }

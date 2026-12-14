@@ -216,10 +216,18 @@ private struct TunerSettings: View {
 struct LogView: View {
     @EnvironmentObject var tv: TVModel
 
+    var body: some View { LogLines(store: tv.logStore, dataPath: tv.dataPath) }
+}
+
+/// Watches only the log, so new lines redraw this window and nothing else.
+private struct LogLines: View {
+    @ObservedObject var store: LogStore
+    let dataPath: String
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                Text(tv.log.joined(separator: "\n"))
+                Text(store.lines.joined(separator: "\n"))
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -227,18 +235,18 @@ struct LogView: View {
                 Color.clear.frame(height: 1).id("end")
             }
             .onAppear { proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: tv.log.count) { _ in proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: store.lines.last) { _ in proxy.scrollTo("end", anchor: .bottom) }
         }
         .frame(minWidth: 600, minHeight: 300)
         .toolbar {
             ToolbarItemGroup {
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(tv.log.joined(separator: "\n"), forType: .string)
+                    NSPasteboard.general.setString(store.lines.joined(separator: "\n"), forType: .string)
                 } label: { Label("Copy", systemImage: "doc.on.doc") }
                 .help("Copy the log")
                 Button {
-                    let url = URL(fileURLWithPath: tv.dataPath).appendingPathComponent("app.log")
+                    let url = URL(fileURLWithPath: dataPath).appendingPathComponent("app.log")
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 } label: { Label("Show Log File", systemImage: "folder") }
                 .help("Show app.log in Finder")
