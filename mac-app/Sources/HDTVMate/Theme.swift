@@ -206,6 +206,7 @@ struct LiveDot: View {
 /// Three bars bouncing next to the channel that's playing.
 struct PlayingIndicator: View {
     var paused = false
+    var color: Color = .accentColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -219,7 +220,7 @@ struct PlayingIndicator: View {
             }
             .frame(width: 14, height: 13, alignment: .bottom)
         }
-        .foregroundStyle(Color.accentColor)
+        .foregroundStyle(color)
         .accessibilityLabel("Playing")
     }
 }

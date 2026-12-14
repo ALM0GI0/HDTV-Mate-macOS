@@ -77,7 +77,7 @@ struct ChannelList: View {
     private func row(_ ch: Channel) -> some View {
         let fav = tv.favorites.contains(ch.id)
         ChannelRow(ch: ch, now: tv.now, favorite: fav, playing: tv.playing?.id == ch.id,
-                   paused: tv.transport.paused, toggleFavorite: { tv.toggleFavorite(ch) })
+                   paused: tv.transport.paused, selected: selection == ch.id, toggleFavorite: { tv.toggleFavorite(ch) })
             .tag(ch.id)
             .contextMenu {
                 Button("Watch") { tv.play(ch) }.disabled(ch.isDRM)
@@ -113,6 +113,8 @@ struct ChannelRow: View {
     let favorite: Bool
     let playing: Bool
     var paused = false
+    /// The highlighted row (accent or gray): accent-colored marks would vanish on it.
+    var selected = false
     var toggleFavorite: () -> Void = {}
     @State private var hover = false
 
@@ -136,7 +138,8 @@ struct ChannelRow: View {
                     Text(e.title.isEmpty ? "Untitled" : e.title)
                         .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
                     ProgressCapsule(value: (now.timeIntervalSince1970 - e.start) / max(1, e.dur), height: 2.5,
-                                    tint: playing ? Color.accentColor : .primary.opacity(0.45), track: .primary.opacity(0.1))
+                                    tint: selected ? .white : (playing ? Color.accentColor : .primary.opacity(0.45)),
+                                    track: selected ? .white.opacity(0.3) : .primary.opacity(0.1))
                         .frame(maxWidth: 150)
                 } else {
                     Text(ch.isDRM ? "Encrypted · can't be played" : (ch.isATSC3 ? "NextGen TV · RF \(ch.rf)" : "RF \(ch.rf)"))
@@ -146,7 +149,7 @@ struct ChannelRow: View {
             }
             Spacer(minLength: 0)
             if playing {
-                PlayingIndicator(paused: paused)
+                PlayingIndicator(paused: paused, color: selected ? .white : .accentColor)
             } else if favorite || hover {
                 Button(action: toggleFavorite) {
                     Image(systemName: favorite ? "star.fill" : "star")
