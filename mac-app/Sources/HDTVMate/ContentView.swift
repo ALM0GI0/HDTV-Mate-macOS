@@ -172,9 +172,11 @@ struct ContentView: View {
         controlsVisible || tv.transport.paused || tv.playerState != .playing
     }
 
+    /// At the leading edge, over the picture. (`.primaryAction` is leading on macOS 13 but
+    /// trailing on newer versions, where it landed on top of the signal details panel.)
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
+        ToolbarItemGroup(placement: .navigation) {
             if let other = tv.counterpart {
                 Button { tv.play(other) } label: {
                     Label("Watch on ATSC \(other.std)", systemImage: "arrow.left.arrow.right")
