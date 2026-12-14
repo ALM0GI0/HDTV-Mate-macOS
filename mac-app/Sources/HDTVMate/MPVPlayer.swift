@@ -18,14 +18,17 @@ final class MPVPlayer {
     /// Playback details shown in the side panel. mpv pushes changes on its event
     /// thread; the UI reads a snapshot, so the main thread never waits on mpv.
     static let infoProperties: [String] = [
-        "video-params/w", "video-params/h", "video-frame-info/interlaced", "video-params/gamma",
+        "video-params/w", "video-params/h", "video-params/gamma",
         "estimated-vf-fps", "container-fps", "video-format", "hwdec-current",
         "frame-drop-count", "decoder-frame-drop-count",
         "audio-codec-name", "audio-params/channel-count", "audio-params/samplerate",
-        "time-pos", "pause", "deinterlace-active", "track-list", "aid",
+        "time-pos", "pause", "sub-text", "track-list", "aid",
     ]
     /// Observed as a node; its seekable range is stored as "buffer-start" / "buffer-end".
     private static let cacheStateID: UInt64 = 1000
+    /// Replies to `pollDeinterlace`, tagged with the stream they were asked about.
+    private static let deinterlaceBase: UInt64 = 1 << 32
+    private var streamGeneration: UInt64 = 0
     private let infoLock = NSLock()
     private var infoValues: [String: String] = [:]
 
@@ -57,9 +60,11 @@ final class MPVPlayer {
             // Audio in the Mac's language when a station has several (English, then the
             // rest), instead of whichever track the station happens to list first.
             ("alang", MPVPlayer.preferredLanguages()),
-            // Captions from the first field only (CC1). The second field carries the
-            // station's program data (XDS), which showed up as junk like "H@FOX NEWS SUNDAY".
-            ("sub-lavc-o", "data_field=first"),
+            // (ATSC 1.0 captions come from the first field only: StreamTap's
+            // CaptionFieldFilter, since mpv doesn't pass "data_field" to the decoder.)
+            // The app draws all captions itself (CaptionOverlay), so ATSC 1.0 and 3.0 look
+            // the same; mpv only decodes them and hands over the text ("sub-text").
+            ("sub-visibility", "no"),
             ("ytdl", "no"),
             ("demuxer-lavf-probe-info", "auto"),
             ("demuxer-lavf-analyzeduration", "1.5"),
@@ -127,9 +132,25 @@ final class MPVPlayer {
                     infoLock.unlock()
                 }
             case MPV_EVENT_START_FILE:
+                infoLock.lock()
+                streamGeneration += 1
+                infoValues["interlaced"] = nil
+                infoLock.unlock()
                 emitLog("[mpv] opening stream")
             case MPV_EVENT_FILE_LOADED:
                 emitLog("[mpv] stream opened, waiting for first frame")
+            case MPV_EVENT_GET_PROPERTY_REPLY:
+                guard ev.pointee.reply_userdata >= MPVPlayer.deinterlaceBase, ev.pointee.error >= 0,
+                      let raw = ev.pointee.data else { break }
+                let prop = raw.assumingMemoryBound(to: mpv_event_property.self).pointee
+                guard prop.format == MPV_FORMAT_STRING, let d = prop.data,
+                      let cs = d.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee,
+                      String(cString: cs) == "yes" else { break }
+                infoLock.lock()
+                if ev.pointee.reply_userdata == MPVPlayer.deinterlaceBase + streamGeneration {
+                    infoValues["interlaced"] = "yes"
+                }
+                infoLock.unlock()
             case MPV_EVENT_PLAYBACK_RESTART:
                 emitLog("[mpv] playback started")
                 DispatchQueue.main.async { [weak self] in self?.onPlaybackStart?() }
@@ -191,6 +212,19 @@ final class MPVPlayer {
                        ("demuxer-max-back-bytes", String(bytes)), ("demuxer-max-bytes", String(bytes))] {
             set(k, v)
         }
+    }
+
+    /// Whether the broadcast is interlaced: "interlaced" in the snapshot becomes "yes" once
+    /// mpv's "auto" deinterlacer has run for the current stream. "deinterlace-active" sends
+    /// no change notifications, and it flips on and off as a 1080i station alternates
+    /// interlaced pictures (shows) and progressive ones (film-based ads), so it's asked for
+    /// regularly, without waiting, and the first "yes" sticks until the next stream.
+    func pollDeinterlace() {
+        infoLock.lock()
+        let tag = MPVPlayer.deinterlaceBase + streamGeneration
+        let known = infoValues["interlaced"] != nil
+        infoLock.unlock()
+        if !known { mpv_get_property_async(mpv, tag, "deinterlace-active", MPV_FORMAT_STRING) }
     }
 
     /// "eng,en,spa,es" from the Mac's language list (3-letter codes for broadcasts).

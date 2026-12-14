@@ -68,7 +68,7 @@ A large SNR gauge you can read from across the room, plus live signal, bitrate a
 <td valign="top">
 
 ### 🎧 Languages & captions
-Choose between the station's audio tracks (English, Spanish, French, described video). Closed captions work on **both ATSC 1.0 and NextGen TV**, and every channel starts in your Mac's language.
+Choose between the station's audio tracks (English, Spanish, French, described video). Closed captions work on **both ATSC 1.0 and NextGen TV**, in one clean style, and every channel starts in your Mac's language.
 
 </td>
 </tr>

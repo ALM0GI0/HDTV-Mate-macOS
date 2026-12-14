@@ -149,6 +149,8 @@ enum UITestHook {
             "channelEntry": tv.channelEntry,
             "banner": tv.bannerVisible,
             "weakSignal": tv.weakSignal,
+            "captionText": tv.player.infoSnapshot()["sub-text"] ?? "",
+            "captionCues": tv.captionCues.count,
             "snr": tv.stats.snr ?? NSNull(),
             "locked": tv.stats.locked,
             "tuner": tv.tunerConnected,

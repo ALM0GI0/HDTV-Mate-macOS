@@ -71,9 +71,9 @@ struct VideoInfo: Equatable {
 
     init(_ v: [String: String]) {
         if let w = v["video-params/w"].flatMap({ Int($0) }), let h = v["video-params/h"].flatMap({ Int($0) }), w > 0, h > 0 {
-            // "auto" deinterlacing is active only for interlaced broadcasts, so that's the
-            // source's own scan type (the frames shown are always progressive by then)
-            let interlaced = v["deinterlace-active"] == "yes" || v["video-frame-info/interlaced"] == "yes"
+            // The broadcast's own scan type (what's shown is progressive by then). ATSC 1.0
+            // sends 1080-line MPEG-2 as 1080i; other sizes count once mpv has deinterlaced.
+            let interlaced = v["interlaced"] == "yes" || (v["video-format"] == "mpeg2video" && h == 1080)
             let scan: String = interlaced ? "i" : "p"
             resolution = "\(w)×\(h) (\(h)\(scan))"
         }
@@ -246,14 +246,13 @@ final class TVModel: ObservableObject {
     @Published var notice: Notice?
     @Published var recordingURL: URL?
     @Published var lastRecording: URL?
-    @Published var captionsOn = true {
-        didSet { player.set("sub-visibility", showCaptions ? "yes" : "no") }
-    }
-    /// ATSC 1.0 captions are drawn by mpv. ATSC 3.0 captions come from the station's caption
-    /// track (TTML) and are drawn by the app (`captionCues`): what mpv finds inside 3.0 video
-    /// doesn't survive the repackaging and shows as junk, so mpv's are off there.
+    /// Closed captions on or off. The app draws them for both standards (CaptionOverlay).
+    @Published var captionsOn = true
+    /// Captions on both standards are drawn by the app, in one style: ATSC 1.0 from the
+    /// text mpv decodes from the video ("sub-text"), ATSC 3.0 from the station's caption
+    /// track (TTML, `captionCues`). (What mpv finds inside 3.0 video doesn't survive the
+    /// repackaging and decodes as junk, so 3.0 uses the caption track.)
     var captionsAvailable: Bool { true }
-    private var showCaptions: Bool { captionsOn && playing?.isATSC3 != true }
     /// ATSC 3.0 captions received so far (newest last), shown by `CaptionOverlay`.
     private(set) var captionCues: [CaptionCue] = []
     /// Tracks of the channel being watched, and the one playing.
@@ -508,6 +507,7 @@ final class TVModel: ObservableObject {
     private var warnedBufferFull = false
 
     private func refreshPlayerState() {
+        if videoStarted { player.pollDeinterlace() }
         let snap: [String: String] = playing == nil ? [:] : player.infoSnapshot()
         let info: VideoInfo = playing == nil ? VideoInfo() : VideoInfo(snap)
         if info != video { video = info }
@@ -986,7 +986,6 @@ final class TVModel: ObservableObject {
         appendLog("[app] streaming to mpv through pipe fd \(fds[0])")
         // auto: deinterlace only interlaced pictures (1080i), not 720p
         player.set("deinterlace", ch.isATSC3 ? "no" : "auto")
-        player.set("sub-visibility", captionsOn && !ch.isATSC3 ? "yes" : "no")
         // ATSC 3.0: keep the broadcast's own clock as the playback time, so the caption
         // track's times line up with what's on screen (also when paused or rewound)
         player.set("rebase-start-time", ch.isATSC3 ? "no" : "yes")
@@ -1007,7 +1006,7 @@ final class TVModel: ObservableObject {
             return
         }
         // The tap forwards the stream to mpv and copies it to a file while recording.
-        guard let t = StreamTap(input: fds[0]) else {
+        guard let t = StreamTap(input: fds[0], firstCaptionFieldOnly: !ch.isATSC3) else {
             close(fds[0])
             userStopped = true
             job?.terminate()

@@ -26,7 +26,7 @@ struct PlayerArea: View {
                 .onTapGesture(count: 2) { onDoubleClick() }
                 .contextMenu { PictureMenu() }
             PlayerStateView(live: tv.live)
-            if tv.captionsOn && tv.playing?.isATSC3 == true && tv.videoStarted {
+            if tv.captionsOn && tv.playing != nil && tv.videoStarted {
                 CaptionOverlay(liftForControls: chromeVisible, theater: theater)
             }
             overlays
@@ -125,10 +125,12 @@ private struct PictureMenu: View {
     }
 }
 
-// MARK: - ATSC 3.0 captions
+// MARK: - Captions
 
-/// The station's captions (ATSC 3.0), drawn like broadcast captions: white on a dark box,
-/// at the bottom (or top) of the picture, in sync with what's on screen.
+/// Closed captions for both standards, drawn the same way: white semibold text with a soft
+/// outline and shadow (no box), centered near the bottom of the picture and lifted above
+/// the controls while they're showing. ATSC 1.0 text comes from mpv's caption decoder,
+/// ATSC 3.0 from the station's caption track, timed on the video's clock.
 struct CaptionOverlay: View {
     @EnvironmentObject var tv: TVModel
     let liftForControls: Bool
@@ -137,16 +139,14 @@ struct CaptionOverlay: View {
 
     var body: some View {
         GeometryReader { g in
-            TimelineView(.periodic(from: .now, by: 0.2)) { _ in
-                let cues = current()
+            TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+                let text = current()
                 VStack {
-                    if let top = cues.first(where: { $0.top }) {
-                        box(top.text, height: g.size.height).padding(.top, theater ? 40 : 70)
-                    }
                     Spacer(minLength: 0)
-                    if let bottom = cues.last(where: { !$0.top }) {
-                        box(bottom.text, height: g.size.height)
-                            .padding(.bottom, liftForControls ? (theater ? 150 : 132) : 36)
+                    if !text.isEmpty {
+                        caption(text, height: g.size.height, width: g.size.width)
+                            .padding(.bottom, liftForControls ? (theater ? 150 : 132) : max(28, g.size.height * 0.07))
+                            .transition(.opacity)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -157,23 +157,37 @@ struct CaptionOverlay: View {
         .accessibilityHidden(true)
     }
 
-    /// Cues on screen now, by the player's position on the broadcast clock.
-    private func current() -> [CaptionCue] {
-        guard let pos = tv.player.infoSnapshot()["time-pos"].flatMap(Double.init) else { return [] }
-        let t = pos.truncatingRemainder(dividingBy: CaptionOverlay.wrap)
-        return tv.captionCues.filter { $0.start <= t + 0.05 && t < $0.end }
+    /// The caption on screen now.
+    private func current() -> String {
+        guard let ch = tv.playing else { return "" }
+        let snap = tv.player.infoSnapshot()
+        let raw: String
+        if ch.isATSC3 {
+            guard let pos = snap["time-pos"].flatMap(Double.init) else { return "" }
+            let t = pos.truncatingRemainder(dividingBy: CaptionOverlay.wrap)
+            raw = tv.captionCues.last(where: { $0.start <= t + 0.05 && t < $0.end })?.text ?? ""
+        } else {
+            raw = snap["sub-text"] ?? ""
+        }
+        // tidy: no stray indentation or blank lines (608 pads lines to position them)
+        return raw.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
     }
 
-    private func box(_ text: String, height: CGFloat) -> some View {
+    private func caption(_ text: String, height: CGFloat, width: CGFloat) -> some View {
         Text(text)
-            .font(.system(size: max(15, min(34, height * 0.042)), weight: .medium))
+            .font(.system(size: max(16, min(40, height * 0.046)), weight: .semibold))
             .multilineTextAlignment(.center)
+            .lineSpacing(2)
             .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.black.opacity(0.78)))
-            .frame(maxWidth: 900)
-            .padding(.horizontal, 40)
+            // outline + soft shadow: readable on any picture without covering it with a box
+            .shadow(color: .black.opacity(0.95), radius: 1, x: 0, y: 0)
+            .shadow(color: .black.opacity(0.9), radius: 1.5, x: 0, y: 1)
+            .shadow(color: .black.opacity(0.55), radius: 8, x: 0, y: 2)
+            .frame(maxWidth: min(1000, width * 0.8))
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
