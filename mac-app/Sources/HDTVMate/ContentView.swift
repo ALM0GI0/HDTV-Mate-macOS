@@ -154,7 +154,10 @@ struct ContentView: View {
                 }
                 // Only a real move shows the controls: ignore jitter, and the "re-enter" events
                 // macOS sends when the controls fade out from under a pointer that's standing still.
-                if let last = lastHover, abs(last.x - p.x) + abs(last.y - p.y) < 6 { return }
+                if let last = lastHover {
+                    let moved: CGFloat = abs(last.x - p.x) + abs(last.y - p.y)
+                    if moved < 6 { return }
+                }
                 lastHover = p
                 pokeControls()
             case .ended:

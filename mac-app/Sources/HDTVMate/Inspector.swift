@@ -213,21 +213,35 @@ private struct ErrorTile: View {
 private struct FormatChips: View {
     let video: VideoInfo
 
+    private struct Chip {
+        let icon: String
+        let text: String
+    }
+
+    /// One chip per detail that's known. (Built step by step: as one array literal of
+    /// optionals inside `body`, Swift 6 gave up type-checking it.)
+    private var chips: [Chip] {
+        var out: [Chip] = []
+        func add(_ icon: String, _ text: String?) {
+            if let t = text, !t.isEmpty { out.append(Chip(icon: icon, text: t)) }
+        }
+        add("rectangle.on.rectangle", video.resolution)
+        add("film", video.codec)
+        add("speedometer", video.fps.map { "\($0) fps" })
+        add("sun.max", video.dynamicRange)
+        add("speaker.wave.2", video.audio)
+        add("cpu", video.decoding)
+        return out
+    }
+
     var body: some View {
-        let chips: [(String, String)] = [
-            ("rectangle.on.rectangle", video.resolution ?? ""),
-            ("film", video.codec ?? ""),
-            ("speedometer", video.fps.map { "\($0) fps" } ?? ""),
-            ("sun.max", video.dynamicRange ?? ""),
-            ("speaker.wave.2", video.audio ?? ""),
-            ("cpu", video.decoding ?? ""),
-        ].filter { !$0.1.isEmpty }
-        if chips.isEmpty {
+        let items: [Chip] = chips
+        if items.isEmpty {
             Text("Waiting for the picture…").font(.system(size: 12)).foregroundStyle(.secondary)
         } else {
             FlowLayout(spacing: 6) {
-                ForEach(chips, id: \.1) { icon, text in
-                    Label(text, systemImage: icon)
+                ForEach(items, id: \.text) { chip in
+                    Label(chip.text, systemImage: chip.icon)
                         .font(.system(size: 11, weight: .medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)

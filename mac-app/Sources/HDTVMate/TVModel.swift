@@ -102,7 +102,10 @@ struct VideoInfo: Equatable {
         }
         let vo: Int? = v["frame-drop-count"].flatMap { Int($0) }
         let dec: Int? = v["decoder-frame-drop-count"].flatMap { Int($0) }
-        if vo != nil || dec != nil { dropped = String((vo ?? 0) + (dec ?? 0)) }
+        if vo != nil || dec != nil {
+            let shown: Int = vo ?? 0, decoded: Int = dec ?? 0
+            dropped = String(shown + decoded)
+        }
         if let a = v["audio-codec-name"], !a.isEmpty {
             var parts: [String] = [a.hasPrefix("pcm") ? "PCM" : a.uppercased().replacingOccurrences(of: "_", with: "-")]
             if let ch = v["audio-params/channel-count"].flatMap({ Int($0) }) {
@@ -831,7 +834,7 @@ final class TVModel: ObservableObject {
         let playable = list.filter { !$0.isDRM }
         if let exact = playable.first(where: { $0.vchan == typed }) { return exact }
         if typed.contains(".") { return nil }
-        let major = playable.filter { $0.vchan.split(separator: ".").first.map(String.init) == typed }
+        let major = playable.filter { $0.vchan == typed || $0.vchan.hasPrefix(typed + ".") }
         return major.first { $0.vchan == typed + ".1" } ?? major.first
     }
 
