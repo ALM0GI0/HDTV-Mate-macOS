@@ -22,7 +22,7 @@ final class MPVPlayer {
         "estimated-vf-fps", "container-fps", "video-format", "hwdec-current",
         "frame-drop-count", "decoder-frame-drop-count",
         "audio-codec-name", "audio-params/channel-count", "audio-params/samplerate",
-        "time-pos", "pause", "track-list", "aid",
+        "time-pos", "pause", "deinterlace-active", "track-list", "aid",
     ]
     /// Observed as a node; its seekable range is stored as "buffer-start" / "buffer-end".
     private static let cacheStateID: UInt64 = 1000

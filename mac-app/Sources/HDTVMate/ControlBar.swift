@@ -183,6 +183,9 @@ struct RightControls: View {
             }
             .help("Signal: \(tv.signalQuality.word). Click for signal details (⌥⌘I)")
             .accessibilityLabel("Signal \(tv.signalQuality.word), show signal details")
+            Button { tv.stop() } label: { Label("Stop", systemImage: "stop.fill") }
+                .help("Stop (⌘.)")
+                .disabled(tv.playing == nil)
             Button { tv.toggleFullScreen() } label: {
                 Label(theater ? "Exit Full Screen" : "Full Screen",
                       systemImage: theater ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -286,10 +289,6 @@ struct AudioMenu: View {
                 Divider()
             }
             Toggle("Closed Captions", isOn: $tv.captionsOn)
-                .disabled(!tv.captionsAvailable)
-            if !tv.captionsAvailable {
-                Text("Captions aren't available on ATSC 3.0 channels yet.")
-            }
         } label: {
             Color.clear.frame(width: 32, height: 32)
         }

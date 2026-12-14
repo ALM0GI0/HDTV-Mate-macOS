@@ -71,7 +71,10 @@ struct VideoInfo: Equatable {
 
     init(_ v: [String: String]) {
         if let w = v["video-params/w"].flatMap({ Int($0) }), let h = v["video-params/h"].flatMap({ Int($0) }), w > 0, h > 0 {
-            let scan: String = v["video-frame-info/interlaced"] == "yes" ? "i" : "p"
+            // "auto" deinterlacing is active only for interlaced broadcasts, so that's the
+            // source's own scan type (the frames shown are always progressive by then)
+            let interlaced = v["deinterlace-active"] == "yes" || v["video-frame-info/interlaced"] == "yes"
+            let scan: String = interlaced ? "i" : "p"
             resolution = "\(w)×\(h) (\(h)\(scan))"
         }
         let shown: Double? = v["estimated-vf-fps"].flatMap { Double($0) }
@@ -142,6 +145,14 @@ struct Notice: Identifiable, Equatable {
     let action: (() -> Void)?
 
     static func == (a: Notice, b: Notice) -> Bool { a.id == b.id }
+}
+
+/// One caption from an ATSC 3.0 station's caption track, timed on the video's clock.
+struct CaptionCue {
+    let start: Double
+    let end: Double
+    let text: String
+    let top: Bool
 }
 
 /// Where new recordings are saved.
@@ -238,11 +249,13 @@ final class TVModel: ObservableObject {
     @Published var captionsOn = true {
         didSet { player.set("sub-visibility", showCaptions ? "yes" : "no") }
     }
-    /// ATSC 3.0 captions come as a separate TTML track the app doesn't show yet; what mpv
-    /// finds inside the 3.0 video is only stray caption metadata, drawn as garbage text.
-    var captionsAvailable: Bool { playing?.isATSC3 != true }
-    private var showCaptions: Bool { captionsOn && captionsAvailable
-    }
+    /// ATSC 1.0 captions are drawn by mpv. ATSC 3.0 captions come from the station's caption
+    /// track (TTML) and are drawn by the app (`captionCues`): what mpv finds inside 3.0 video
+    /// doesn't survive the repackaging and shows as junk, so mpv's are off there.
+    var captionsAvailable: Bool { true }
+    private var showCaptions: Bool { captionsOn && playing?.isATSC3 != true }
+    /// ATSC 3.0 captions received so far (newest last), shown by `CaptionOverlay`.
+    private(set) var captionCues: [CaptionCue] = []
     /// Tracks of the channel being watched, and the one playing.
     @Published var audioTracks: [AudioTrack] = []
     @Published var audioTrackID: Int?
@@ -931,6 +944,7 @@ final class TVModel: ObservableObject {
             audioTrackID = nil
         }
         lastTrackListJSON = nil
+        captionCues = []
         playing = ch
         videoStarted = false
         stats = Stats()
@@ -970,8 +984,12 @@ final class TVModel: ObservableObject {
         }
         resetLog("$ " + cmd)
         appendLog("[app] streaming to mpv through pipe fd \(fds[0])")
-        player.set("deinterlace", ch.isATSC3 ? "no" : "yes")
+        // auto: deinterlace only interlaced pictures (1080i), not 720p
+        player.set("deinterlace", ch.isATSC3 ? "no" : "auto")
         player.set("sub-visibility", captionsOn && !ch.isATSC3 ? "yes" : "no")
+        // ATSC 3.0: keep the broadcast's own clock as the playback time, so the caption
+        // track's times line up with what's on screen (also when paused or rewound)
+        player.set("rebase-start-time", ch.isATSC3 ? "no" : "yes")
         player.set("pause", "no")
         // A track number picked on another channel must not carry over (mpv keeps "aid"
         // between streams): use this channel's own pick, else the Mac's language.
@@ -1154,6 +1172,15 @@ final class TVModel: ObservableObject {
         }
         if line.hasPrefix("AUDIO: ") {
             parseAnnouncedAudio(String(line.dropFirst(7)))
+            return
+        }
+        if line.hasPrefix("CAPTION: ") {
+            if let d = line.dropFirst(9).data(using: .utf8),
+               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let s = o["start"] as? Double, let e = o["end"] as? Double, let text = o["text"] as? String {
+                captionCues.append(CaptionCue(start: s, end: e, text: text, top: (o["region"] as? String) == "top"))
+                if captionCues.count > 4000 { captionCues.removeFirst(captionCues.count - 4000) }  // ~2 h
+            }
             return
         }
         if line.hasPrefix("[atsc3] track ") && line.hasSuffix("lost") {

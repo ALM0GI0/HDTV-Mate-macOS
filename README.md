@@ -68,7 +68,7 @@ A large SNR gauge you can read from across the room, plus live signal, bitrate a
 <td valign="top">
 
 ### 🎧 Languages & captions
-Choose between the station's audio tracks (English, Spanish, French, described video). Closed captions are available on ATSC 1.0, and channels start in your Mac's language.
+Choose between the station's audio tracks (English, Spanish, French, described video). Closed captions work on **both ATSC 1.0 and NextGen TV**, and every channel starts in your Mac's language.
 
 </td>
 </tr>
@@ -227,7 +227,8 @@ Check the antenna cable, then open **Signal Details** (⌥⌘I) and turn the ant
 
 - **Lock icon:** the channel is encrypted (DRM) by the broadcaster and can't be played by any third-party app. The same station is often on ATSC 1.0; right-click it and choose **Watch on ATSC 1.0**.
 - **No sound:** install the AC-4 decoder from **Settings → Tuner**.
-- **Not supported yet:** MMTP-only services and ATSC 3.0 captions.
+- **Not supported yet:** MMTP-only services.
+- **Same sound in every language:** a station may send its main English mix on all language tracks when a show has no translation. That comes from the broadcast, not the app.
 </details>
 
 <details>

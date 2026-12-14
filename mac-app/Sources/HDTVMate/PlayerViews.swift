@@ -26,6 +26,9 @@ struct PlayerArea: View {
                 .onTapGesture(count: 2) { onDoubleClick() }
                 .contextMenu { PictureMenu() }
             PlayerStateView(live: tv.live)
+            if tv.captionsOn && tv.playing?.isATSC3 == true && tv.videoStarted {
+                CaptionOverlay(liftForControls: chromeVisible, theater: theater)
+            }
             overlays
         }
         .environment(\.colorScheme, .dark)
@@ -119,6 +122,58 @@ private struct PictureMenu: View {
         } else {
             Button(tv.isTheater ? "Exit Full Screen" : "Full Screen") { tv.toggleFullScreen() }
         }
+    }
+}
+
+// MARK: - ATSC 3.0 captions
+
+/// The station's captions (ATSC 3.0), drawn like broadcast captions: white on a dark box,
+/// at the bottom (or top) of the picture, in sync with what's on screen.
+struct CaptionOverlay: View {
+    @EnvironmentObject var tv: TVModel
+    let liftForControls: Bool
+    let theater: Bool
+    private static let wrap = 8_589_934_592.0 / 90_000      // MPEG-TS clock wraps every ~26.5 h
+
+    var body: some View {
+        GeometryReader { g in
+            TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+                let cues = current()
+                VStack {
+                    if let top = cues.first(where: { $0.top }) {
+                        box(top.text, height: g.size.height).padding(.top, theater ? 40 : 70)
+                    }
+                    Spacer(minLength: 0)
+                    if let bottom = cues.last(where: { !$0.top }) {
+                        box(bottom.text, height: g.size.height)
+                            .padding(.bottom, liftForControls ? (theater ? 150 : 132) : 36)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .animation(.easeOut(duration: 0.2), value: liftForControls)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    /// Cues on screen now, by the player's position on the broadcast clock.
+    private func current() -> [CaptionCue] {
+        guard let pos = tv.player.infoSnapshot()["time-pos"].flatMap(Double.init) else { return [] }
+        let t = pos.truncatingRemainder(dividingBy: CaptionOverlay.wrap)
+        return tv.captionCues.filter { $0.start <= t + 0.05 && t < $0.end }
+    }
+
+    private func box(_ text: String, height: CGFloat) -> some View {
+        Text(text)
+            .font(.system(size: max(15, min(34, height * 0.042)), weight: .medium))
+            .multilineTextAlignment(.center)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.black.opacity(0.78)))
+            .frame(maxWidth: 900)
+            .padding(.horizontal, 40)
     }
 }
 

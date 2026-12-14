@@ -596,6 +596,83 @@ def watchdog(house, main_ident):
                 return
 
 
+# ------------------------------------------------------------------ captions (IMSC1 / TTML)
+TS_WRAP = 2 ** 33 / 90000.0         # MPEG-TS timestamps wrap every ~26.5 h
+
+
+def ttml_time(v):
+    """'321:53:10.435', '00:00:05:12' (frames, taken as 30 fps) or '12.5s' -> seconds."""
+    if not v:
+        return None
+    v = v.strip()
+    try:
+        if v.endswith("ms"):
+            return float(v[:-2]) / 1000
+        if v.endswith("s"):
+            return float(v[:-1])
+        parts = v.split(":")
+        if len(parts) == 4:
+            h, m, sec, fr = parts
+            return int(h) * 3600 + int(m) * 60 + float(sec) + float(fr) / 30
+        if len(parts) == 3:
+            h, m, sec = parts
+            return int(h) * 3600 + int(m) * 60 + float(sec)
+    except ValueError:
+        return None
+    return None
+
+
+def ttml_captions(doc):
+    """[(begin, end, text, region)] from a TTML document (IMSC1 text profile)."""
+    out = []
+    for m in re.finditer(r"<p\b([^>]*)>(.*?)</p>", doc, re.S):
+        attrs, body = m.group(1), m.group(2)
+        b, e = ttml_time(attr(attrs, "begin")), ttml_time(attr(attrs, "end"))
+        if b is None or e is None or e <= b:
+            continue
+        body = re.sub(r"<br\s*/?>", "\n", body)
+        text = re.sub(r"<[^>]+>", "", body)
+        text = (text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
+                    .replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&"))
+        lines = [" ".join(l.split()) for l in text.split("\n")]
+        text = "\n".join(l for l in lines if l)
+        if text:
+            out.append((b, e, text, attr(attrs, "region") or "bottom"))
+    return out
+
+
+class CaptionTrack:
+    """The service's caption track (IMSC1 TTML in fMP4 segments). Each caption is printed
+    once as `CAPTION: {"start", "end", "text", "region"}`, with times on the same clock as
+    the video in the MPEG-TS the app plays (seconds, wrapped like TS timestamps), so the
+    app can show it in sync with the picture, also when paused or rewound."""
+    def __init__(self, tsi, info, wrap):
+        self.tsi, self.info, self.wrap = tsi, info, wrap
+        self.init_toi = info.get("init_toi", INIT_TOI)
+        self.init, self.started, self.last, self.segs, self.delivered_at = b"", False, -1, 0, None
+        self.seen = []                     # recent (start, text), to skip repeats
+
+    def is_init(self, toi):
+        return toi == self.init_toi or toi == INIT_TOI
+
+    def on_object(self, toi, data):
+        if self.is_init(toi):
+            return
+        self.segs += 1
+        for chunk in re.findall(rb"<tt\b.*?</tt>", data, re.S):
+            for b, e, text, region in ttml_captions(chunk.decode("utf-8", "replace")):
+                key = (round(b, 2), text)
+                if key in self.seen:
+                    continue
+                self.seen.append(key)
+                del self.seen[:-200]
+                if self.wrap:
+                    shift = b - (b % TS_WRAP)
+                    b, e = b - shift, e - shift
+                print("CAPTION: " + json.dumps({"start": round(b, 3), "end": round(e, 3), "text": text,
+                                                "region": region}), file=sys.stderr, flush=True)
+
+
 def stall_reason(now, tracks, gate, tracks_at):
     """Why the live stream counts as stalled, or None. Every track that is playing must
     deliver a segment within STALL_TIMEOUT s: of getting the track list at first
@@ -657,6 +734,9 @@ class Pipeline:
         else:
             cmd += ["-map", "0:a"] + afilt + acodec
         if args.mux_out:
+            if mux_fmt == "mpegts":
+                # keep the broadcast's own timestamps (no 1.4 s mux delay): captions are timed on them
+                cmd += ["-mpegts_copyts", "1"]
             cmd += ["-f", mux_fmt, "-y", args.mux_out]
             log("starting muxer: " + " ".join(cmd))
             self.ff = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
@@ -716,6 +796,7 @@ def main():
     ap.add_argument("--list", action="store_true", help="print services and tracks, then exit")
     ap.add_argument("--service", help="virtual channel (13.1), serviceId, or name")
     ap.add_argument("--lang", default=None, help="audio language (en/eng, es/spa, ...); default: main role")
+    ap.add_argument("--no-captions", action="store_true", help="don't read the caption track")
     ap.add_argument("--audio-tsi", type=int, default=None,
                     help="audio track by TSI (from the AUDIO: line); falls back to --lang, then the main track")
     ap.add_argument("--out", help="write <out>_video.mp4 / <out>_audio.mp4")
@@ -889,6 +970,12 @@ def main():
                         if audio is not None:
                             tracks[audio] = Track(audio, tr[audio], asink, gate)
                             sinks.append(asink)
+                        subs = [k for k, v in sorted(tr.items()) if v.get("type") in ("subtitles", "text")
+                                and v.get("codecs", "").startswith("stpp")]
+                        if subs and args.play and args.mux_out and not args.no_captions:
+                            cap = next((k for k in subs if lang_match(tr[k].get("lang"), "eng")), subs[0])
+                            tracks[cap] = CaptionTrack(cap, tr[cap], wrap=True)
+                            log("captions from tsi %d (%s)" % (cap, tr[cap].get("lang", "")))
                         in_setup = False
                         tracks_at = time.time()
                         for k, t in tracks.items():
