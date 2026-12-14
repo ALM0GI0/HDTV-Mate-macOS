@@ -320,7 +320,11 @@ static int it_load_fw(const char *path)
 			ret = -EINVAL; goto out;
 		}
 		u8 seg = p[3];
-		plen = 4 + (size_t)seg * 3;
+		plen = 4 + (size_t)seg * 3;           /* header + segment table */
+		if (i + plen > (size_t)sz) {          /* the table itself must be inside the file */
+			fprintf(stderr, "[bridge] bad firmware block length at %zu\n", i);
+			ret = -EINVAL; goto out;
+		}
 		for (j = 0; j < seg; j++) blen += p[6 + j * 3];
 		if (!blen) { i += plen; continue; }
 		plen += blen;
@@ -807,7 +811,17 @@ static int streaming_start(void)
 		u8 *buf = malloc(URB_BUF_SIZE);
 		libusb_fill_bulk_transfer(g_xfers[i], B.h, EP_TS, buf, URB_BUF_SIZE, ts_cb, (void *)1, 0);
 		r = libusb_submit_transfer(g_xfers[i]);
-		if (r) { fprintf(stderr, "submit transfer: %s\n", libusb_error_name(r)); return -EIO; }
+		if (r) {
+			fprintf(stderr, "submit transfer: %s\n", libusb_error_name(r));
+			/* the ones already submitted are in flight: cancel them and wait until they
+			 * have completed, so the caller can close the device safely */
+			g_xfers[i]->user_data = NULL;
+			g_stop = 1;
+			for (int k = 0; k < i; k++)
+				if (g_xfers[k]->user_data) libusb_cancel_transfer(g_xfers[k]);
+			event_thread(NULL);          /* handles events until none is busy (or ~3 s) */
+			return -EIO;
+		}
 	}
 	pthread_create(&g_evt, NULL, event_thread, NULL);
 	fprintf(stderr, "[ts] streaming started\n");
@@ -1078,7 +1092,14 @@ int main(int argc, char **argv)
 	if (atsc3 && plp != NO_STREAM_ID_FILTER) fprintf(stderr, "PLP %u\n", plp);
 	if (fe_tune(g_fe, atsc3, hz, plp)) fprintf(stderr, "tune returned error\n");
 
-	if (streaming_start()) { fprintf(stderr, "streaming start failed\n"); goto done; }
+	if (streaming_start()) {
+		fprintf(stderr, "streaming start failed\n");
+		g_stop = 1;
+		ring_finish(&g_ts_ring, "TS");
+		ring_finish(&g_pcap_ring, "pcap");
+		ring_finish(&g_guide_ring, "guide");
+		goto done;
+	}
 
 	u64 last_bytes = 0;
 	for (int t = 0; !g_stop && (!secs || t < secs); t++) {
@@ -1091,20 +1112,26 @@ int main(int argc, char **argv)
 			break;
 		}
 		status_line(g_fe, st, line, sizeof(line));
+		/* copy the counters under the lock; print after releasing it, so a slow stderr
+		 * reader never holds up the USB callbacks */
+		u64 ip_pkts = 0, lls = 0;
 		pthread_mutex_lock(&out_lock);
-		u64 b = g_ts_bytes;
-		double mbps = (b - last_bytes) * 8 / 1e6;
-		last_bytes = b;
+		u64 b = g_ts_bytes, pkts = g_ts_pkts, tei = g_ts_tei, cc_err = g_ts_cc_err;
 		if (atsc3 && g_alp) {
 			const struct alp_stats *as = alp_user_stats(g_alp);
-			fprintf(stderr, "[%4ds] %s  TS %.2f Mbps  IP pkts %llu  LLS %llu\n", t + 1, line,
-				mbps, (unsigned long long)as->ip_packets, (unsigned long long)as->type_lls);
-		} else {
-			fprintf(stderr, "[%4ds] %s  TS %.2f Mbps  pkts %llu  TEI %llu  CC-err %llu\n", t + 1, line,
-				mbps, (unsigned long long)g_ts_pkts, (unsigned long long)g_ts_tei,
-				(unsigned long long)g_ts_cc_err);
+			ip_pkts = as->ip_packets;
+			lls = as->type_lls;
 		}
 		pthread_mutex_unlock(&out_lock);
+		double mbps = (b - last_bytes) * 8 / 1e6;
+		last_bytes = b;
+		if (atsc3 && g_alp)
+			fprintf(stderr, "[%4ds] %s  TS %.2f Mbps  IP pkts %llu  LLS %llu\n", t + 1, line,
+				mbps, (unsigned long long)ip_pkts, (unsigned long long)lls);
+		else
+			fprintf(stderr, "[%4ds] %s  TS %.2f Mbps  pkts %llu  TEI %llu  CC-err %llu\n", t + 1, line,
+				mbps, (unsigned long long)pkts, (unsigned long long)tei,
+				(unsigned long long)cc_err);
 		if (g_ts_ring.dead || g_pcap_ring.dead) { fprintf(stderr, "output closed, stopping\n"); break; }
 	}
 	g_stop = 1;

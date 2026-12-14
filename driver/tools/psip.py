@@ -199,18 +199,15 @@ def decode(ts):
             break
         secs = Sections(eit_pids)
     events = {}
-    for s in eit_raw:
+    for s in eit_raw:                       # in stream order: later sections are newer
         try:
             sid, ev = parse_eit(s, gps_offset)
         except (IndexError, ValueError, struct.error):
             continue
-        lst = events.setdefault(sid, [])
+        byst = events.setdefault(sid, {})
         for e in ev:
-            if e not in lst:
-                lst.append(e)
-    for lst in events.values():
-        lst.sort(key=lambda e: e["start"])
-    return vct, events
+            byst[e["start"]] = e            # an updated event replaces the older version
+    return vct, {sid: sorted(byst.values(), key=lambda e: e["start"]) for sid, byst in events.items()}
 
 
 if __name__ == "__main__":

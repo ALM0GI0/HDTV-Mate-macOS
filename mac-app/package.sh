@@ -27,66 +27,93 @@ PUBLIC="${PUBLIC:-0}"
 NCPU="$(sysctl -n hw.ncpu)"
 mkdir -p "$BUILD"
 
+# Pinned downloads. Each cached copy lives in a folder named after its version, so
+# changing a version here fetches it again instead of reusing an old copy.
+LIBUSB_VERSION=1.0.27
+MPV_HEADERS=v0.37.0                   # libmpv API headers (mpv-player/mpv tag)
+IINA_VERSION=1.5.1                    # the mpv player libraries come from IINA's release
+IINA_SHA256=f414507ec60bcfeda3a9f539f74470253e31b619d031e7a9e9a71519da1598cd   # IINA.v1.5.1.dmg
+PBS_TAG=20261110                      # python-build-standalone release (checked against its SHA256SUMS)
+PY_VERSION=3.13.18
+FFMPEG_AC4_COMMIT=cd6bcf9b2b2ec74e1c9f588d181c295d56c9b19d   # ferrellsl/ffmpeg-ac4, branch ffmpeg-6.0.1
+
 say() { echo "$*"; }
 fail() { echo; echo "ERROR: $*"; exit 1; }
+sha256_is() { [ "$(shasum -a 256 "$1" | awk '{print $1}')" = "$2" ]; }   # file expected-hash
 
 say "1/8 Checking tools ($ARCH, macOS $(sw_vers -productVersion))"
 xcode-select -p >/dev/null 2>&1 || { xcode-select --install || true; fail "Install Apple's command line tools (a window just opened), then run this again."; }
 [ -f "$DRIVER/dvb-usb-it9303-01.fw" ] || fail "Missing $DRIVER/dvb-usb-it9303-01.fw"
 DEPS="$BUILD/deps"
-mkdir -p "$DEPS/include/mpv" "$DEPS/lib" "$DEPS/mpvlibs"
+USB="$DEPS/libusb-$LIBUSB_VERSION"
+MPVINC="$DEPS/mpv-headers-$MPV_HEADERS"
+MPVLIBS="$DEPS/mpvlibs-iina-$IINA_VERSION"
+mkdir -p "$MPVINC/mpv"
 
 say "2/8 Getting libusb and the mpv player libraries (first time only)"
-if [ ! -f "$DEPS/lib/libusb-1.0.a" ]; then
-    ( cd "$BUILD" && rm -rf libusb-1.0.27 \
-      && curl -fsSL https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2 | tar -xj \
-      && cd libusb-1.0.27 && ./configure --prefix="$DEPS" --disable-shared --enable-static >/dev/null \
+if [ ! -f "$USB/lib/libusb-1.0.a" ]; then
+    ( cd "$BUILD" && rm -rf "libusb-$LIBUSB_VERSION" \
+      && curl -fsSL "https://github.com/libusb/libusb/releases/download/v$LIBUSB_VERSION/libusb-$LIBUSB_VERSION.tar.bz2" | tar -xj \
+      && cd "libusb-$LIBUSB_VERSION" && ./configure --prefix="$USB" --disable-shared --enable-static >/dev/null \
       && make -j"$NCPU" >/dev/null 2>&1 && make install >/dev/null ) || fail "libusb build failed"
 fi
 for h in client.h render.h render_gl.h; do
-    [ -f "$DEPS/include/mpv/$h" ] || curl -fsSL "https://raw.githubusercontent.com/mpv-player/mpv/v0.37.0/libmpv/$h" -o "$DEPS/include/mpv/$h" \
+    [ -f "$MPVINC/mpv/$h" ] || curl -fsSL "https://raw.githubusercontent.com/mpv-player/mpv/$MPV_HEADERS/libmpv/$h" -o "$MPVINC/mpv/$h" \
         || fail "couldn't download mpv header $h"
 done
-if ! ls "$DEPS"/mpvlibs/libmpv*.dylib >/dev/null 2>&1; then
-    AUTH=(); [ -n "${GITHUB_TOKEN:-}" ] && AUTH=(-H "Authorization: Bearer $GITHUB_TOKEN")   # CI: avoid the API rate limit
-    DMGURL=$(curl -fsSL ${AUTH[@]+"${AUTH[@]}"} https://api.github.com/repos/iina/iina/releases/latest | grep -o 'https://[^"]*\.dmg' | head -1 || true)
-    [ -n "$DMGURL" ] || fail "couldn't find IINA's download (it provides the mpv player libraries)"
+if ! ls "$MPVLIBS"/libmpv*.dylib >/dev/null 2>&1; then
+    DMGURL="https://github.com/iina/iina/releases/download/v$IINA_VERSION/IINA.v$IINA_VERSION.dmg"
     say "   downloading $(basename "$DMGURL")…"
-    curl -fsSL "$DMGURL" -o "$BUILD/iina.dmg"
+    curl -fsSL "$DMGURL" -o "$BUILD/iina.dmg" || fail "couldn't download $DMGURL (it provides the mpv player libraries)"
+    sha256_is "$BUILD/iina.dmg" "$IINA_SHA256" \
+        || { rm -f "$BUILD/iina.dmg"; fail "$(basename "$DMGURL") doesn't match its pinned SHA-256"; }
+    rm -rf "$MPVLIBS" "$MPVLIBS.tmp"; mkdir -p "$MPVLIBS.tmp"
     MNT="$(mktemp -d)"
     hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$BUILD/iina.dmg" >/dev/null
     IINA="$(find "$MNT" -maxdepth 1 -name '*.app' | head -1)"
-    cp "$IINA"/Contents/Frameworks/*.dylib "$DEPS/mpvlibs/" 2>/dev/null || true
+    cp "$IINA"/Contents/Frameworks/*.dylib "$MPVLIBS.tmp/" 2>/dev/null || true
     hdiutil detach "$MNT" -quiet || true
     rm -f "$BUILD/iina.dmg"
-    ls "$DEPS"/mpvlibs/libmpv*.dylib >/dev/null 2>&1 || fail "IINA's download didn't contain libmpv"
+    ls "$MPVLIBS.tmp"/libmpv*.dylib >/dev/null 2>&1 || fail "IINA's download didn't contain libmpv"
+    mv "$MPVLIBS.tmp" "$MPVLIBS"
 fi
-LIBMPV="$(ls "$DEPS"/mpvlibs/libmpv*.dylib | head -1)"
+LIBMPV="$(ls "$MPVLIBS"/libmpv*.dylib | head -1)"
 lipo -archs "$LIBMPV" | grep -q "$ARCH" || fail "IINA's libmpv has no $ARCH slice ($(lipo -archs "$LIBMPV"))"
 mkdir -p "$DEPS/mpvlink"; ln -sf "$LIBMPV" "$DEPS/mpvlink/libmpv.dylib"
 
 say "3/8 Building the hdtvmate driver and the app"
-CFL=(-O2 -std=gnu11 -I"$DRIVER/shim" -I"$DRIVER/vendor" -I"$DEPS/include/libusb-1.0"
+CFL=(-O2 -std=gnu11 -I"$DRIVER/shim" -I"$DRIVER/vendor" -I"$USB/include/libusb-1.0"
      -Wno-switch -Wno-incompatible-pointer-types-discards-qualifiers -Wno-unused-value
      -Wno-sometimes-uninitialized -Wno-parentheses -Wno-enum-compare -Wno-unknown-warning-option)
 clang "${CFL[@]}" "$DRIVER/src/hdtvmate.c" "$DRIVER/vendor/cxd2878.c" "$DRIVER/vendor/alp_user.c" \
-      -o "$BUILD/hdtvmate" "$DEPS/lib/libusb-1.0.a" -lz -lpthread -lobjc \
+      -o "$BUILD/hdtvmate" "$USB/lib/libusb-1.0.a" -lz -lpthread -lobjc \
       -framework IOKit -framework CoreFoundation -framework Security || fail "hdtvmate build failed"
 SFLAGS=(-c release --scratch-path "$HERE/.build/swift-$ARCH"
-        -Xcc "-I$DEPS/include" -Xcc -DGL_SILENCE_DEPRECATION
-        -Xswiftc -Xcc -Xswiftc "-I$DEPS/include"
+        -Xcc "-I$MPVINC" -Xcc -DGL_SILENCE_DEPRECATION
+        -Xswiftc -Xcc -Xswiftc "-I$MPVINC"
         -Xlinker "-L$DEPS/mpvlink" -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
-swift build "${SFLAGS[@]}" 2>&1 | grep -E "error|warning: unable" || true
+# A failed build must stop here: otherwise an older binary left in .build would be packaged.
+SWLOG="$BUILD/swift-build.log"
+if ! swift build "${SFLAGS[@]}" >"$SWLOG" 2>&1; then
+    grep -E "error|warning: unable" "$SWLOG" || tail -n 40 "$SWLOG"
+    fail "the app didn't build (full log: $SWLOG)"
+fi
+grep -E "error|warning: unable" "$SWLOG" || true
 SWBIN="$(swift build "${SFLAGS[@]}" --show-bin-path)/HDTVMate"
 [ -x "$SWBIN" ] || fail "the app didn't build (run: cd $HERE && swift build ${SFLAGS[*]})"
 
 say "4/8 Building a small ffmpeg$([ "$PUBLIC" = 1 ] || echo " with the AC-4 decoder") (first time takes a few minutes)"
-FFSRC="$HERE/.build/src/ffmpeg-ac4"
-FFB="$BUILD/ffmpeg-min5-$PUBLIC"          # bump when the configure options change
+FFREV="${FFMPEG_AC4_COMMIT:0:12}"
+FFSRC="$HERE/.build/src/ffmpeg-ac4-$FFREV"
+FFB="$BUILD/ffmpeg-min5-$FFREV-$PUBLIC"   # bump min5 when the configure options change
 if [ ! -x "$FFB/ffmpeg" ]; then
-    if [ ! -d "$FFSRC/.git" ]; then
-        rm -rf "$FFSRC"; mkdir -p "$(dirname "$FFSRC")"
-        git clone -q --depth 1 -b ffmpeg-6.0.1 https://github.com/ferrellsl/ffmpeg-ac4 "$FFSRC"
+    if [ "$(git -C "$FFSRC" rev-parse HEAD 2>/dev/null || true)" != "$FFMPEG_AC4_COMMIT" ]; then
+        rm -rf "$FFSRC"; mkdir -p "$FFSRC"
+        # exactly the pinned commit (git checks it by its hash), not whatever the branch has now
+        ( cd "$FFSRC" && git init -q \
+          && git fetch -q --depth 1 https://github.com/ferrellsl/ffmpeg-ac4 "$FFMPEG_AC4_COMMIT" \
+          && git checkout -q FETCH_HEAD ) || fail "couldn't get ffmpeg-ac4 commit $FFMPEG_AC4_COMMIT"
+        [ "$(git -C "$FFSRC" rev-parse HEAD)" = "$FFMPEG_AC4_COMMIT" ] || fail "ffmpeg-ac4 checkout isn't $FFMPEG_AC4_COMMIT"
     fi
     chmod +x "$FFSRC/configure"; find "$FFSRC" -name '*.sh' -exec chmod +x {} +
     EXTRA=(); [ "$PUBLIC" = 1 ] || EXTRA+=(--enable-decoder=ac4)
@@ -103,17 +130,19 @@ if [ ! -x "$FFB/ffmpeg" ]; then
 fi
 
 say "5/8 Fetching a private Python (first time only)"
-PY="$BUILD/python"
+PY="$BUILD/python-$PY_VERSION-$PBS_TAG"
 if [ ! -x "$PY/bin/python3" ]; then
-    PBS=https://github.com/astral-sh/python-build-standalone/releases
-    TAG=$(curl -fsSI "$PBS/latest" | awk -F/ 'tolower($0) ~ /^location:/ {print $NF}' | tr -d '\r' || true)
-    [ -n "$TAG" ] || fail "Couldn't find the latest standalone Python release"
-    NAME=$(curl -fsSL "$PBS/download/$TAG/SHA256SUMS" | awk '{print $2}' \
-           | grep -E "^cpython-3\.13\.[0-9]+\+[0-9]+-$PYARCH-apple-darwin-install_only\.tar\.gz$" | head -1 || true)
-    [ -n "$NAME" ] || fail "Couldn't find a Python download for $PYARCH in release $TAG"
-    URL="$PBS/download/$TAG/$NAME"
+    PBS="https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG"
+    NAME="cpython-$PY_VERSION+$PBS_TAG-$PYARCH-apple-darwin-install_only.tar.gz"
+    SUM=$(curl -fsSL "$PBS/SHA256SUMS" | awk -v n="$NAME" '$2 == n {print $1}' || true)
+    [ -n "$SUM" ] || fail "Couldn't find $NAME in the SHA256SUMS of Python release $PBS_TAG"
     say "   downloading ${NAME}…"
-    rm -rf "$PY"; curl -fsSL "$URL" | tar -xz -C "$BUILD"
+    TGZ="$BUILD/python.tar.gz"
+    curl -fsSL "$PBS/$NAME" -o "$TGZ" || fail "couldn't download $NAME"
+    sha256_is "$TGZ" "$SUM" || { rm -f "$TGZ"; fail "$NAME doesn't match its SHA-256 in SHA256SUMS"; }
+    rm -rf "$PY" "$PY.tmp"; mkdir -p "$PY.tmp"
+    tar -xzf "$TGZ" -C "$PY.tmp" && mv "$PY.tmp/python" "$PY" || fail "couldn't unpack $NAME"
+    rm -rf "$PY.tmp" "$TGZ"
     rm -rf "$PY"/lib/python3.*/{test,idlelib,tkinter,turtledemo,ensurepip} "$PY"/include "$PY"/share \
            "$PY"/lib/{tcl,tk,itcl,thread}* "$PY"/lib/python3.*/lib-dynload/_tkinter* 2>/dev/null || true
 fi
@@ -151,7 +180,7 @@ cp "$FFB/ffmpeg" "$R/bin/ffmpeg"
 [ "$PUBLIC" = 1 ] || cp "$FFB/ffmpeg" "$R/bin/ffmpeg-ac4"
 cp -R "$PY" "$R/python"
 # IINA also ships Swift runtime libraries (libswift*.dylib); macOS 13+ has those built in.
-for d in "$DEPS"/mpvlibs/*.dylib; do
+for d in "$MPVLIBS"/*.dylib; do
     case "$(basename "$d")" in libswift*) ;; *) cp "$d" "$FW/" ;; esac
 done
 # Every library reference must resolve inside the app: rewrite anything absolute to @rpath.

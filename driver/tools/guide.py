@@ -12,7 +12,7 @@ Progress goes to stderr as "PROGRESS: ..." and every save as "GUIDE: ...", which
 app watches to reload the channel list. Guide data only replaces events in the time
 range it covers, so older far-ahead data is kept until newer data arrives.
 """
-import json, os, signal, struct, subprocess, sys, tempfile, time
+import contextlib, fcntl, json, os, signal, struct, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import psip
 
@@ -35,37 +35,63 @@ def load_channels():
         return []
 
 
+@contextlib.contextmanager
+def channels_lock():
+    """Hold channels.json.lock around a read-modify-write of channels.json (tvui.py's
+    scan takes the same lock), so neither overwrites the other's changes."""
+    fd = os.open(CHFILE + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)                        # releases the lock
+
+
 def save_channels(chans):
-    tmp = CHFILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(chans, f, indent=1)
-    os.replace(tmp, CHFILE)
+    # a uniquely named temp file renamed over channels.json: never a truncated list
+    fd, tmp = tempfile.mkstemp(prefix=".channels.", suffix=".tmp", dir=os.path.dirname(CHFILE))
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o644)
+            json.dump(chans, f, indent=1)
+        os.replace(tmp, CHFILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def merge(rf, vct, events, now=None):
     """Merge freshly read events for RF `rf` into channels.json. Returns (channels, events) updated."""
     now = now or time.time()
     src = {"%d.%d" % (v["major"], v["minor"]): v["source_id"] for v in vct}
-    chans = load_channels()
-    n_ch = n_ev = 0
-    for c in chans:
-        if c.get("std") != "1.0" or c.get("rf") != rf:
-            continue
-        sid = src.get(c.get("vchan"))
-        new = [e for e in events.get(sid, []) if e["dur"] > 0] if sid is not None else []
-        if not new:
-            continue
-        lo = min(e["start"] for e in new)
-        hi = max(e["start"] + e["dur"] for e in new)
-        old = [e for e in (c.get("epg") or []) if e["start"] + e["dur"] > now - KEEP_PAST]
-        kept = [e for e in old if e["start"] + e["dur"] <= lo or e["start"] >= hi]
-        merged = sorted(kept + new, key=lambda e: e["start"])
-        if merged != c.get("epg"):
-            c["epg"] = merged
-            n_ch += 1
-            n_ev += len(new)
-    if n_ch:
-        save_channels(chans)
+    with channels_lock():
+        chans = load_channels()
+        n_ch = n_ev = 0
+        for c in chans:
+            if c.get("std") != "1.0" or c.get("rf") != rf:
+                continue
+            sid = src.get(c.get("vchan"))
+            new = [e for e in events.get(sid, []) if e["dur"] > 0] if sid is not None else []
+            if not new:
+                continue
+            lo = min(e["start"] for e in new)
+            hi = max(e["start"] + e["dur"] for e in new)
+            old = [e for e in (c.get("epg") or []) if e["start"] + e["dur"] > now - KEEP_PAST]
+            kept = [e for e in old if e["start"] + e["dur"] <= lo or e["start"] >= hi]
+            # one event per start time, the newest version winning (also cleans up
+            # duplicates saved by older versions)
+            by_start = {e["start"]: e for e in kept}
+            by_start.update((e["start"], e) for e in new)
+            merged = sorted(by_start.values(), key=lambda e: e["start"])
+            if merged != c.get("epg"):
+                c["epg"] = merged
+                n_ch += 1
+                n_ev += len(new)
+        if n_ch:
+            save_channels(chans)
     return n_ch, n_ev
 
 
@@ -102,13 +128,12 @@ class Reader:
             self.gps_offset = s[13]
         elif tid == 0xCB and pid in self.eit_pids:
             sid, ev = psip.parse_eit(s, self.gps_offset)
-            lst = self.events.setdefault(sid, [])
+            byst = self.events.setdefault(sid, {})
             for e in ev:
-                if e not in lst:
-                    lst.append(e)
+                byst[e["start"]] = e                # an updated event replaces the older version
 
     def result(self):
-        ev = {sid: sorted(lst, key=lambda e: e["start"]) for sid, lst in self.events.items()}
+        ev = {sid: sorted(byst.values(), key=lambda e: e["start"]) for sid, byst in self.events.items()}
         return self.vct, ev
 
     def count(self):

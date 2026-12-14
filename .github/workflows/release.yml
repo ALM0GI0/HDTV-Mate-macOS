@@ -59,18 +59,17 @@ jobs:
             echo "version=0.0.${GITHUB_RUN_NUMBER}-dev" >> "$GITHUB_OUTPUT"
           fi
 
-      # Cache build dependencies.
+      # Cache build dependencies. package.sh pins their versions, so its hash is the key;
+      # no restore-keys: a cache saved by an older package.sh is never reused.
       - name: Cache build dependencies
         uses: actions/cache@v4
         with:
           path: |
             mac-app/.build/pkg-${{ matrix.arch }}/deps
             mac-app/.build/pkg-${{ matrix.arch }}/ffmpeg-min*-1
-            mac-app/.build/pkg-${{ matrix.arch }}/python
+            mac-app/.build/pkg-${{ matrix.arch }}/python-*
             mac-app/.build/src
           key: deps-${{ matrix.runner }}-${{ hashFiles('mac-app/package.sh') }}
-          restore-keys: |
-            deps-${{ matrix.runner }}-
 
       # Build the actual application.
       - name: Build shareable app
@@ -79,7 +78,8 @@ jobs:
           APP_VERSION: ${{ steps.ver.outputs.version }}
           BUILD_NUMBER: ${{ github.run_number }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: bash mac-app/package.sh
+        # macOS's own bash 3.2, the one users' Macs run package.sh with
+        run: /bin/bash mac-app/package.sh
 
       # Turn the app into a drag-to-Applications DMG (unsigned, like the zip;
       # no paid Apple Developer account, Developer ID or notarization needed).

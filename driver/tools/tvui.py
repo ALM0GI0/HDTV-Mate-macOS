@@ -8,7 +8,7 @@ Opens http://localhost:8765 . Click a channel to watch it in an ffplay window.
 "Scan" finds ATSC 1.0 / 3.0 stations and reads their channel names
 (ATSC 1.0: PSIP TVCT, ATSC 3.0: LLS SLT) into channels.json.
 """
-import json, os, re, shlex, signal, subprocess, sys, tempfile, threading, time, webbrowser
+import contextlib, fcntl, html, json, os, re, shlex, signal, subprocess, sys, tempfile, threading, time, webbrowser
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import psip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +22,10 @@ PORT = int(os.environ.get("TVUI_PORT", "8765"))
 
 STAT_RE = re.compile(r"\[\s*(\d+)s\]\s+(\S+)\s+RF\s+(-?[\d.]+) dBm\s+SNR\s+(-?[\d.]+) dB")
 LOCK_RE = re.compile(r"RF\s+(\d+)\s+\(\s*(\d+) MHz\)\s+ATSC (1\.0|3\.0)\s+LOCK\s+\S+\s+RF\s+(-?[\d.]+) dBm\s+SNR\s+(-?[\d.]+) dB")
-SLT_RE = re.compile(r"^\s*(\d*)\.(\d*)\s+(\S+)\s+(Linear A/V|Linear audio|App-based|ESG|EAS|\?)\s+SLS\s+\S+\s+\((\w+)\)(\s+\[DRM\])?")
+# One service line of the driver's SLT printout: "  %3s.%-3s %-12s %-13s SLS %s:%s (%s)%s".
+# The name may be empty or contain spaces; the category and "SLS" after it anchor it.
+SLT_RE = re.compile(r"^\s*(\d*)\.(\d*) (.*?)\s+(Linear A/V|Linear audio|App-based|ESG|EAS|\?)\s+"
+                    r"SLS \S*\s+\(([^)]*)\)(\s+\[DRM\])?\s*$")
 
 lock = threading.Lock()
 HEADLESS = False
@@ -47,13 +50,49 @@ def load_channels():
         return []
 
 
+@contextlib.contextmanager
+def channels_lock():
+    """Hold channels.json.lock around a read-modify-write of channels.json, so a
+    scan and guide.py (which updates the guide while you watch) can't overwrite
+    each other's changes. guide.py takes the same lock."""
+    fd = os.open(CHFILE + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)                        # releases the lock
+
+
 def save_channels(ch):
-    # write a temp file and rename it over channels.json, so a kill mid-write
-    # never leaves a truncated list (guide.py saves the same way)
-    tmp = CHFILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(ch, f, indent=1)
-    os.replace(tmp, CHFILE)
+    # write a uniquely named temp file next to channels.json and rename it over
+    # it, so a kill mid-write never leaves a truncated list (guide.py does the same)
+    fd, tmp = tempfile.mkstemp(prefix=".channels.", suffix=".tmp", dir=os.path.dirname(CHFILE))
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o644)
+            json.dump(ch, f, indent=1)
+        os.replace(tmp, CHFILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def merge_scan(old, new, first, last, keep_rfs=()):
+    """The channel list after scanning RF first..last: channels on other RFs (and on
+    `keep_rfs`, locked but unreadable this time) are kept; the rest are replaced by
+    what the scan found. A channel that comes back without a guide keeps its old one."""
+    prev = {(c.get("std"), c.get("rf"), c.get("vchan")): c for c in old}
+    out = [c for c in old if not (first <= (c.get("rf") or 0) <= last) or c.get("rf") in keep_rfs]
+    for c in new:
+        o = prev.get((c.get("std"), c.get("rf"), c.get("vchan")))
+        if not c.get("epg") and o and o.get("epg"):
+            c = dict(c, epg=o["epg"])
+        out.append(c)
+    out.sort(key=sort_key)
+    return out
 
 
 def sort_key(c):
@@ -187,12 +226,40 @@ def play(ch, lang=""):
 
 
 def run_capture(args, timeout=120):
+    """Run hdtvmate; returns (exit status, stderr text)."""
     p = subprocess.run([HDTV] + args, cwd=DRIVER, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
-    return p.stderr.decode("utf-8", "replace")
+    return p.returncode, p.stderr.decode("utf-8", "replace")
+
+
+EXIT_DISCONNECTED = 4               # hdtvmate: the stick went away mid-run
+UNCHANGED = "your channel list was not changed."
+
+
+class ScanFailed(Exception):
+    """The scan's results can't be trusted, so channels.json is left as it was.
+    `code` is tvui.py's exit status: 2 stick not found, 4 unplugged, 1 anything else."""
+    def __init__(self, msg, code=1):
+        Exception.__init__(self, msg)
+        self.code = code
+
+
+def check_tuner(rc, err, doing):
+    """Raise ScanFailed unless hdtvmate ran normally."""
+    if rc == 0:
+        return
+    if "not found. Is the stick plugged in" in err:
+        raise ScanFailed("HDTV Mate not found. Plug in the stick and scan again.", 2)
+    if rc == EXIT_DISCONNECTED:
+        raise ScanFailed("The HDTV Mate was unplugged during the scan; " + UNCHANGED, 4)
+    last = next((l.strip() for l in reversed(err.splitlines()) if l.strip()), "")
+    raise ScanFailed("The tuner failed while %s (hdtvmate exit %d%s); %s"
+                     % (doing, rc, (": " + last) if last else "", UNCHANGED))
 
 
 def scan(first, last):
+    """Scan RF first..last and merge the result into channels.json. Returns 0, or
+    ScanFailed's exit code when nothing was saved. state["scan_msg"] says what happened."""
     stop_playback()
     with lock:
         state["scanning"] = True
@@ -201,7 +268,7 @@ def scan(first, last):
     try:
         p = subprocess.Popen([HDTV, "scan", str(first), str(last)], cwd=DRIVER, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        locks, buf = [], b""
+        locks, buf, other = [], b"", []
         while True:
             b = p.stderr.read(1)
             if not b:
@@ -217,21 +284,35 @@ def scan(first, last):
                         state["scan_msg"] = line.strip()
                     if HEADLESS:
                         print("PROGRESS: " + line.strip(), file=sys.stderr, flush=True)
+                elif line.strip():
+                    other = (other + [line])[-20:]
             else:
                 buf += b
-        p.wait()
+        if buf.strip():
+            other.append(buf.decode("utf-8", "replace"))
+        # Not found, unplugged mid-scan, ...: a partial or empty result would wipe out
+        # good channels, so keep the list as it is.
+        check_tuner(p.wait(), "\n".join(other), "scanning")
+        if not locks:
+            raise ScanFailed("No stations found on RF %d-%d. Check the antenna and try again; %s"
+                             % (first, last, UNCHANGED))
 
-        chans = []
+        old = load_channels()
+        old_rfs = set(c.get("rf") for c in old)
+        chans, keep_rfs = [], set()           # keep_rfs: locked, but no names read this time
         for rf, std, rfl, snr in locks:
             with lock:
                 state["scan_msg"] = "Reading channel names on RF %d (ATSC %s)..." % (rf, std)
             if HEADLESS:
                 print("PROGRESS: " + state["scan_msg"], file=sys.stderr, flush=True)
+            doing = "reading channel names on RF %d" % rf
             if std == "1.0":
                 tmp = tempfile.NamedTemporaryFile(suffix=".ts", delete=False).name
-                run_capture(["tune", str(rf), "-1", "-o", tmp, "-t", "5"], timeout=40)
                 try:
-                    data = open(tmp, "rb").read()
+                    rc, err = run_capture(["tune", str(rf), "-1", "-o", tmp, "-t", "5"], timeout=40)
+                    check_tuner(rc, err, doing)
+                    with open(tmp, "rb") as f:
+                        data = f.read()
                 finally:
                     os.unlink(tmp)
                 vct, events = psip.decode(data)
@@ -242,26 +323,49 @@ def scan(first, last):
                                       "name": v["name"], "program": v["program"], "drm": False,
                                       "audio_only": v["service_type"] == 3, "rf_dbm": rfl, "snr": snr,
                                       "epg": events.get(v["source_id"], [])})
+                elif rf in old_rfs:
+                    keep_rfs.add(rf)
                 else:
                     chans.append({"std": "1.0", "rf": rf, "vchan": "RF%d" % rf, "name": "RF %d" % rf,
                                   "program": None, "drm": False, "rf_dbm": rfl, "snr": snr, "epg": []})
             else:
-                err = run_capture(["tune", str(rf), "-t", "6"], timeout=40)
+                rc, err = run_capture(["tune", str(rf), "-t", "6"], timeout=40)
+                check_tuner(rc, err, doing)
+                found, slt_seen = {}, False
                 for line in err.splitlines():
+                    slt_seen = slt_seen or "Service List (SLT)" in line
                     m = SLT_RE.match(line)
                     if m and m.group(4) in ("Linear A/V", "Linear audio"):
-                        chans.append({"std": "3.0", "rf": rf, "vchan": "%s.%s" % (m.group(1), m.group(2)),
-                                      "name": m.group(3), "drm": bool(m.group(6)),
-                                      "proto": m.group(5), "audio_only": m.group(4) == "Linear audio",
-                                      "rf_dbm": rfl, "snr": snr})
-        chans.sort(key=sort_key)
-        save_channels(chans)
+                        vchan = "%s.%s" % (m.group(1), m.group(2))
+                        # the driver prints the SLT again whenever its version changes:
+                        # one entry per channel, from the latest printout
+                        found[vchan] = {"std": "3.0", "rf": rf, "vchan": vchan,
+                                        "name": html.unescape(m.group(3).strip()), "drm": bool(m.group(6)),
+                                        "proto": m.group(5), "audio_only": m.group(4) == "Linear audio",
+                                        "rf_dbm": rfl, "snr": snr}
+                chans.extend(found.values())
+                if not slt_seen and rf in old_rfs:
+                    keep_rfs.add(rf)
+        # merge into the list as it is now (guide.py may have updated it meanwhile)
+        with channels_lock():
+            merged = merge_scan(load_channels(), chans, first, last, keep_rfs)
+            save_channels(merged)
+        n = sum(1 for c in merged if first <= (c.get("rf") or 0) <= last)
+        msg = "Found %d channels on %d frequencies." % (n, len(locks))
+        if len(merged) > n:
+            msg += " Kept %d channel(s) outside RF %d-%d." % (len(merged) - n, first, last)
         with lock:
-            state["channels"] = chans
-            state["scan_msg"] = "Found %d channels on %d frequencies." % (len(chans), len(locks))
+            state["channels"] = merged
+            state["scan_msg"] = msg
+        return 0
+    except ScanFailed as e:
+        with lock:
+            state["scan_msg"] = str(e)
+        return e.code
     except Exception as e:
         with lock:
-            state["scan_msg"] = "Scan failed: %s" % e
+            state["scan_msg"] = "Scan failed: %s; %s" % (e, UNCHANGED)
+        return 1
     finally:
         with lock:
             state["scanning"] = False
@@ -388,9 +492,9 @@ def main():
         HEADLESS = True
         first = int(sys.argv[2]) if len(sys.argv) > 2 else 14
         last = int(sys.argv[3]) if len(sys.argv) > 3 else 36
-        scan(first, last)
+        rc = scan(first, last)
         print("DONE: " + state["scan_msg"], file=sys.stderr, flush=True)
-        return
+        sys.exit(rc)
     if not os.access(HDTV, os.X_OK):
         sys.exit("build hdtvmate first (make -f Makefile.in) - expected %s" % HDTV)
     state["channels"] = load_channels()

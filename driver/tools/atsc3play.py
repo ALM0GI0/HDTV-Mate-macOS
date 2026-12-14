@@ -19,7 +19,7 @@ segments as fragmented MP4.
 
 Only clear (non-DRM) services can be played.
 """
-import argparse, gzip, json, os, queue, re, shutil, struct, subprocess, sys, tempfile, threading, time, zlib
+import argparse, gzip, json, os, queue, re, shutil, signal, struct, subprocess, sys, tempfile, threading, time, zlib
 
 LLS_ADDR, LLS_PORT = "224.0.23.60", 4937
 INIT_TOI = 0xFFFFFFFF          # usual init-segment TOI; the S-TSID EFDT can declare another
@@ -36,6 +36,9 @@ AUDIO_FILTER = "aresample=48000:async=1:min_hard_comp=0.01,aformat=channel_layou
 SINK_QUEUE = 30                # segments buffered per output before the oldest are dropped (live input)
 GATE_TIMEOUT = 12              # s after the track list to wait for every track's first segment
 STALE_PARTIAL = 10             # s without data before a partial object is dropped
+RESTART_GAP = 30               # a segment this far behind the last one: the station restarted its numbering
+STALL_TIMEOUT = 15             # live: s without a delivered segment before giving up (exit 3) so the app retunes
+EXIT_STALLED, EXIT_SIGNALLING = 3, 4
 # DASH codecs -> ffmpeg decoder name (for anything other than AC-4)
 DECODERS = {"ac-3": "ac3", "ec-3": "eac3", "mp4a": "aac"}
 # ISO 639-1 <-> 639-2 (B and T forms) for --lang; the MPD may use either
@@ -196,12 +199,14 @@ class Objects:
 
     def evict(self, now, tracks):
         """Drop partials that can no longer be used: their segment number is at or
-        before what the track already delivered, or nothing arrived for a while."""
+        just behind what the track already delivered (Track.on_object would drop
+        them), or nothing arrived for a while. A segment far behind is kept: the
+        station restarted its numbering, and on_object starts over from it."""
         for key in list(self.o):
             tsi, toi = key
             t = tracks.get(tsi)
             if now - self.o[key]["t"] > STALE_PARTIAL or \
-                    (t is not None and t.started and not t.is_init(toi) and toi <= t.last):
+                    (t is not None and t.started and not t.is_init(toi) and t.last - RESTART_GAP <= toi <= t.last):
                 del self.o[key]
 
 
@@ -434,6 +439,7 @@ class Track:
         self.last = -1
         self.pending = {}
         self.segs = 0
+        self.delivered_at = None            # time of the last media segment sent to the sink
 
     def is_init(self, toi):
         return toi == self.init_toi or toi == INIT_TOI
@@ -446,7 +452,7 @@ class Track:
         if self.init is None:
             return
         if toi <= self.last:
-            if not (self.started and toi < self.last - 30):
+            if not (self.started and toi < self.last - RESTART_GAP):
                 return                              # old or repeated segment
             # far behind: the station restarted its segment numbering
             log("track %s: segment numbering restarted (%d after %d)" % (self.info.get("type"), toi, self.last))
@@ -484,6 +490,7 @@ class Track:
                 self.sink.put(data)
                 self.last = nxt
                 self.segs += 1
+                self.delivered_at = time.time()
                 if self.segs == 1:
                     log("first %s segment delivered (%d bytes)" % (self.info.get("type"), len(data)))
             else:
@@ -556,6 +563,54 @@ def audio_decoder_ok(codecs):
 
 class Fatal(Exception):
     """Stop with a message and a nonzero exit code."""
+    def __init__(self, msg, code=1):
+        Exception.__init__(self, msg)
+        self.code = code
+
+
+def is_sls(obj):
+    """Does this TSI 0 object look like the SLS (multipart USBD/S-TSID/MPD, or a bare
+    S-TSID)? A gzip-compressed one is taken as a candidate too: parse_sls unzips it."""
+    return obj[:2] == b"\x1f\x8b" or b"S-TSID" in obj or b"multipart" in obj[:400]
+
+
+def track_ids(tr):
+    """What the receiver is tuned to in a track list: each track's TSI and init TOI."""
+    return {k: v.get("init_toi") for k, v in tr.items()}
+
+
+def describe_ids(ids):
+    return ", ".join("tsi %d init %d" % (k, v) for k, v in sorted(ids.items())) or "none"
+
+
+def watchdog(house, main_ident):
+    """Live input can stop altogether (no signal): the main loop then waits in a read
+    and never gets to its housekeeping. Poke it with SIGALRM once a second while that
+    lasts, so its handler can still run the stall check."""
+    while house["on"]:
+        time.sleep(1)
+        if house["on"] and time.time() - house["t"] > 1:
+            try:
+                signal.pthread_kill(main_ident, signal.SIGALRM)
+            except (OSError, ValueError):
+                return
+
+
+def stall_reason(now, tracks, gate, tracks_at):
+    """Why the live stream counts as stalled, or None. Every track that is playing must
+    deliver a segment within STALL_TIMEOUT s: of getting the track list at first
+    (the start gate gives up on a missing track after GATE_TIMEOUT), then of its last one."""
+    if tracks_at is None or not tracks:
+        return None
+    for t in (gate.tracks if gate is not None else tracks.values()):
+        kind = t.info.get("type") or "tsi %d" % t.tsi
+        if t.delivered_at is None:
+            if now - tracks_at > STALL_TIMEOUT:
+                return "no %s segment %d s after the track list%s" % (
+                    kind, STALL_TIMEOUT, "" if t.init is not None else " (its init segment never arrived)")
+        elif now - t.delivered_at > STALL_TIMEOUT:
+            return "no %s segment for %d s (last was segment %d)" % (kind, STALL_TIMEOUT, t.last)
+    return None
 
 
 class Pipeline:
@@ -688,6 +743,20 @@ def main():
     video = audio = None
     t0 = time.time()
     next_tick, errors, in_setup = 0.0, 0, False
+    tracks_at, track_list = None, None      # when the tracks were set up; their TSIs + init TOIs
+    sls_done, sls_changed = set(), None     # SLS TOIs already checked; a changed track list seen once
+    # live: the stall check (exit 3) also runs when no data arrives at all
+    house = {"t": t0, "on": live}
+
+    def on_alarm(signum, frame):
+        if house["on"] and time.time() - house["t"] > 1:
+            why = stall_reason(time.time(), tracks, gate, tracks_at)
+            if why:
+                house["on"] = False
+                raise Fatal("stalled: " + why, EXIT_STALLED)
+    if live:
+        signal.signal(signal.SIGALRM, on_alarm)
+        threading.Thread(target=watchdog, args=(house, threading.current_thread().ident), daemon=True).start()
 
     try:
         for ip, port, payload in pcap_packets(src):
@@ -738,16 +807,35 @@ def main():
 
                     # 2) SLS on TSI 0
                     if tsi == 0:
-                        if sls_seen:
-                            continue
+                        if toi in sls_done:
+                            continue                # this version was checked already
                         obj = objs.feed((0, toi), length, start, data)
-                        if obj is None or b"S-TSID" not in obj and b"multipart" not in obj[:400]:
+                        if obj is None:
+                            continue
+                        if sls_seen:
+                            sls_done.add(toi)
+                        if not is_sls(obj):
                             continue
                         parts = parse_sls(obj)
                         tr = build_tracks(parts)
                         if not tr:
                             continue
+                        if sls_seen:
+                            # a new version of the SLS: if the tracks moved to other TSIs or
+                            # init TOIs, what we receive no longer matches; the app retunes.
+                            # A changed list is acted on when the next copy confirms it.
+                            ids = track_ids(tr)
+                            if ids != track_list:
+                                if ids != sls_changed:
+                                    sls_changed = ids
+                                    sls_done.discard(toi)
+                                    continue
+                                raise Fatal("signalling changed: tracks were %s, now %s"
+                                            % (describe_ids(track_list), describe_ids(ids)), EXIT_SIGNALLING)
+                            continue
                         sls_seen = in_setup = True
+                        sls_done.add(toi)
+                        track_list = track_ids(tr)
                         log("tracks:")
                         for k, v in sorted(tr.items()):
                             log("  tsi %-3d %-9s %-5s %-18s %s" % (k, v.get("type"), v.get("lang", ""), v.get("codecs", ""), v.get("role", "")))
@@ -802,6 +890,7 @@ def main():
                             tracks[audio] = Track(audio, tr[audio], asink, gate)
                             sinks.append(asink)
                         in_setup = False
+                        tracks_at = time.time()
                         for k, t in tracks.items():
                             held = early.get(k, {})
                             for toi_ in [x for x in held if t.is_init(x)]:          # init first
@@ -850,7 +939,12 @@ def main():
             if now < next_tick:
                 continue
             next_tick = now + 0.25
+            house["t"] = now
             objs.evict(now, tracks)
+            if live:
+                why = stall_reason(now, tracks, gate, tracks_at)
+                if why:
+                    raise Fatal("stalled: " + why, EXIT_STALLED)
             if gate is not None and gate.start is None and gate.first and now - gate.created > GATE_TIMEOUT:
                 for m in gate.missing():
                     log("no %s segment from tsi %d after %d s%s -> starting without it"
@@ -879,6 +973,7 @@ def main():
                     raise Fatal("player closed the stream" if pipe is not None
                                 else "couldn't write %s: %s" % (s.path, s.failed))
     finally:
+        house["on"] = False                 # no stall check during the cleanup
         normal = sys.exc_info()[0] is None
         for s in sinks:
             s.close()
@@ -902,6 +997,6 @@ if __name__ == "__main__":
         main()
     except Fatal as e:
         log(str(e))
-        sys.exit(1)
+        sys.exit(e.code)
     except (KeyboardInterrupt, BrokenPipeError):
         pass
