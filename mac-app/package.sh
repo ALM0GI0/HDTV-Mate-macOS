@@ -38,7 +38,17 @@ PY_VERSION=3.13.18
 FFMPEG_AC4_COMMIT=cd6bcf9b2b2ec74e1c9f588d181c295d56c9b19d   # ferrellsl/ffmpeg-ac4, branch ffmpeg-6.0.1
 
 say() { echo "$*"; }
-fail() { echo; echo "ERROR: $*"; exit 1; }
+# On GitHub Actions, errors also go on the run's summary page as annotations, which
+# anyone can read (the full log needs a sign-in with admin rights).
+annotate() {
+    [ -n "${GITHUB_ACTIONS:-}" ] || return 0
+    printf '::error title=package.sh::%s\n' "$(printf '%s' "$*" | sed 's/%/%25/g' | tr '\n' ' ')"
+}
+annotate_log() {   # the first error lines of a build log, each as an annotation
+    [ -n "${GITHUB_ACTIONS:-}" ] && [ -f "$1" ] || return 0
+    { grep -E "error|Error|ERROR" "$1" || true; } | head -n 15 | while IFS= read -r l; do annotate "$l"; done
+}
+fail() { echo; echo "ERROR: $*"; annotate "$*"; exit 1; }
 sha256_is() { [ "$(shasum -a 256 "$1" | awk '{print $1}')" = "$2" ]; }   # file expected-hash
 
 say "1/8 Checking tools ($ARCH, macOS $(sw_vers -productVersion))"
@@ -54,8 +64,9 @@ say "2/8 Getting libusb and the mpv player libraries (first time only)"
 if [ ! -f "$USB/lib/libusb-1.0.a" ]; then
     ( cd "$BUILD" && rm -rf "libusb-$LIBUSB_VERSION" \
       && curl -fsSL "https://github.com/libusb/libusb/releases/download/v$LIBUSB_VERSION/libusb-$LIBUSB_VERSION.tar.bz2" | tar -xj \
-      && cd "libusb-$LIBUSB_VERSION" && ./configure --prefix="$USB" --disable-shared --enable-static >/dev/null \
-      && make -j"$NCPU" >/dev/null 2>&1 && make install >/dev/null ) || fail "libusb build failed"
+      && cd "libusb-$LIBUSB_VERSION" && ./configure --prefix="$USB" --disable-shared --enable-static >"$BUILD/libusb-build.log" 2>&1 \
+      && make -j"$NCPU" >>"$BUILD/libusb-build.log" 2>&1 && make install >>"$BUILD/libusb-build.log" 2>&1 ) \
+      || { tail -n 30 "$BUILD/libusb-build.log" 2>/dev/null || true; annotate_log "$BUILD/libusb-build.log"; fail "libusb build failed"; }
 fi
 for h in client.h render.h render_gl.h; do
     [ -f "$MPVINC/mpv/$h" ] || curl -fsSL "https://raw.githubusercontent.com/mpv-player/mpv/$MPV_HEADERS/libmpv/$h" -o "$MPVINC/mpv/$h" \
@@ -87,7 +98,8 @@ CFL=(-O2 -std=gnu11 -I"$DRIVER/shim" -I"$DRIVER/vendor" -I"$USB/include/libusb-1
      -Wno-sometimes-uninitialized -Wno-parentheses -Wno-enum-compare -Wno-unknown-warning-option)
 clang "${CFL[@]}" "$DRIVER/src/hdtvmate.c" "$DRIVER/vendor/cxd2878.c" "$DRIVER/vendor/alp_user.c" \
       -o "$BUILD/hdtvmate" "$USB/lib/libusb-1.0.a" -lz -lpthread -lobjc \
-      -framework IOKit -framework CoreFoundation -framework Security || fail "hdtvmate build failed"
+      -framework IOKit -framework CoreFoundation -framework Security >"$BUILD/hdtvmate-build.log" 2>&1 \
+      || { cat "$BUILD/hdtvmate-build.log"; annotate_log "$BUILD/hdtvmate-build.log"; fail "hdtvmate build failed"; }
 SFLAGS=(-c release --scratch-path "$HERE/.build/swift-$ARCH"
         -Xcc "-I$MPVINC" -Xcc -DGL_SILENCE_DEPRECATION
         -Xswiftc -Xcc -Xswiftc "-I$MPVINC"
@@ -96,6 +108,7 @@ SFLAGS=(-c release --scratch-path "$HERE/.build/swift-$ARCH"
 SWLOG="$BUILD/swift-build.log"
 if ! swift build "${SFLAGS[@]}" >"$SWLOG" 2>&1; then
     grep -E "error|warning: unable" "$SWLOG" || tail -n 40 "$SWLOG"
+    annotate_log "$SWLOG"
     fail "the app didn't build (full log: $SWLOG)"
 fi
 grep -E "error|warning: unable" "$SWLOG" || true
@@ -125,8 +138,11 @@ if [ ! -x "$FFB/ffmpeg" ]; then
         --enable-parser=mpegvideo,ac3,h264,hevc,aac \
         --enable-decoder=mpeg2video,ac3,eac3,h264,hevc,aac,pcm_s16le --enable-encoder=pcm_s16le,aac,h264_videotoolbox --enable-videotoolbox \
         --enable-filter=aresample,aformat,anull,bwdif,yadif,format,scale --enable-protocol=file,pipe,fd \
-        --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,hevc_mp4toannexb ${EXTRA[@]+"${EXTRA[@]}"} >/dev/null \
-      && make -j"$NCPU" ffmpeg >/dev/null 2>&1 ) || fail "ffmpeg build failed (see $FFB/ffbuild/config.log)"
+        --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,hevc_mp4toannexb ${EXTRA[@]+"${EXTRA[@]}"} >"$FFB/configure.log" 2>&1 \
+      && make -j"$NCPU" ffmpeg >"$FFB/make.log" 2>&1 ) \
+      || { tail -n 30 "$FFB/make.log" 2>/dev/null || tail -n 30 "$FFB/configure.log" 2>/dev/null || true
+           annotate_log "$FFB/configure.log"; annotate_log "$FFB/make.log"
+           fail "ffmpeg build failed (see $FFB/ffbuild/config.log)"; }
 fi
 
 say "5/8 Fetching a private Python (first time only)"
