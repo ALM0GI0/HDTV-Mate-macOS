@@ -127,66 +127,143 @@ private struct PictureMenu: View {
 
 // MARK: - Captions
 
-/// Closed captions for both standards, drawn the same way: white semibold text with a soft
-/// outline and shadow (no box), centered near the bottom of the picture and lifted above
-/// the controls while they're showing. ATSC 1.0 text comes from mpv's caption decoder,
-/// ATSC 3.0 from the station's caption track, timed on the video's clock.
+/// One caption, placed where the station put it. `y` is a fraction of the picture's
+/// height: the text hangs from it (`fromTop`) or sits on it. Stations move captions to
+/// stay clear of scoreboards, name titles and on-screen text, so the app follows them.
+struct CaptionBlock: Equatable {
+    var text: String
+    var fromTop: Bool
+    var y: Double
+
+    static let none = CaptionBlock(text: "", fromTop: false, y: 0.9)
+    private static let wrap = 8_589_934_592.0 / 90_000      // MPEG-TS clock wraps every ~26.5 h
+
+    init(text: String, fromTop: Bool, y: Double) {
+        self.text = CaptionBlock.tidy(text)
+        self.fromTop = fromTop
+        self.y = y
+    }
+
+    /// ATSC 1.0: mpv's "sub-text/ass", one `{\an7}{\pos(x,y)}text` per line joined by `\N`.
+    /// ffmpeg lays the CEA-608 grid (15 rows) over the middle 80% of a 384×288 canvas.
+    init(ass: String) {
+        var lines: [String] = []
+        var rows: [Int] = []
+        for segment in ass.components(separatedBy: "\\N") {
+            var text = "", tags = ""
+            var inTag = false
+            for c in segment {
+                if c == "{" { inTag = true } else if c == "}" { inTag = false } else if inTag { tags.append(c) } else { text.append(c) }
+            }
+            text = text.replacingOccurrences(of: "\\h", with: " ").trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            lines.append(text)
+            if let r = tags.range(of: "\\pos("), let close = tags[r.upperBound...].firstIndex(of: ")") {
+                let xy = tags[r.upperBound..<close].split(separator: ",")
+                if xy.count == 2, let y = Double(xy[1].trimmingCharacters(in: .whitespaces)) {
+                    rows.append(min(14, max(0, Int(((y / 288 - 0.1) / CaptionBlock.row).rounded()))))
+                }
+            }
+        }
+        let text = lines.joined(separator: "\n")
+        guard let first = rows.min(), let last = rows.max() else {
+            self.init(text: text, fromTop: false, y: 0.9)
+            return
+        }
+        // Captions in the upper half hang from their first row, the rest sit on their last.
+        if first + last < 14 {
+            self.init(text: text, fromTop: true, y: 0.1 + CaptionBlock.row * Double(first))
+        } else {
+            self.init(text: text, fromTop: false, y: 0.1 + CaptionBlock.row * Double(last + 1))
+        }
+    }
+
+    /// Height of one CEA-608 row, as a fraction of the picture.
+    static let row = 0.8 / 15
+
+    /// The caption on screen now.
+    static func current(_ tv: TVModel) -> CaptionBlock {
+        guard let ch = tv.playing else { return .none }
+        let snap = tv.player.infoSnapshot()
+        if ch.isATSC3 {
+            guard let pos = snap["time-pos"].flatMap(Double.init) else { return .none }
+            let t = pos.truncatingRemainder(dividingBy: wrap)
+            guard let cue = tv.captionCues.last(where: { $0.start <= t + 0.05 && t < $0.end }) else { return .none }
+            return CaptionBlock(text: cue.text, fromTop: cue.top, y: cue.y)
+        }
+        return CaptionBlock(ass: snap["sub-text/ass"] ?? "")
+    }
+
+    /// No stray indentation or blank lines (608 pads lines with spaces to position them).
+    private static func tidy(_ s: String) -> String {
+        s.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+}
+
+/// Closed captions for both standards, drawn the same way: white text with a soft outline
+/// and shadow (no box), centered across the picture, at the height the station chose.
+/// Sized and placed against the picture itself (not the window), like on a TV, and kept
+/// clear of the controls and the channel banner while they're showing.
 struct CaptionOverlay: View {
     @EnvironmentObject var tv: TVModel
     let liftForControls: Bool
     let theater: Bool
-    private static let wrap = 8_589_934_592.0 / 90_000      // MPEG-TS clock wraps every ~26.5 h
 
     var body: some View {
         GeometryReader { g in
             TimelineView(.periodic(from: .now, by: 0.15)) { _ in
-                let text = current()
-                VStack {
-                    Spacer(minLength: 0)
-                    if !text.isEmpty {
-                        caption(text, height: g.size.height, width: g.size.width)
-                            .padding(.bottom, liftForControls ? (theater ? 150 : 132) : max(28, g.size.height * 0.07))
-                            .transition(.opacity)
-                    }
+                let c = CaptionBlock.current(tv)
+                if !c.text.isEmpty {
+                    let pic = picture(in: g.size)
+                    let edge = pic.minY + pic.height * c.y
+                    caption(c.text, picture: pic)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: c.fromTop ? .top : .bottom)
+                        .padding(c.fromTop ? .top : .bottom,
+                                 c.fromTop ? max(edge, topClearance) : max(g.size.height - edge, bottomClearance))
                 }
-                .frame(maxWidth: .infinity)
-                .animation(.easeOut(duration: 0.2), value: liftForControls)
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    /// The caption on screen now.
-    private func current() -> String {
-        guard let ch = tv.playing else { return "" }
-        let snap = tv.player.infoSnapshot()
-        let raw: String
-        if ch.isATSC3 {
-            guard let pos = snap["time-pos"].flatMap(Double.init) else { return "" }
-            let t = pos.truncatingRemainder(dividingBy: CaptionOverlay.wrap)
-            raw = tv.captionCues.last(where: { $0.start <= t + 0.05 && t < $0.end })?.text ?? ""
-        } else {
-            raw = snap["sub-text"] ?? ""
+    /// Where mpv draws the picture: fitted to the view, keeping its shape.
+    private func picture(in size: CGSize) -> CGRect {
+        let aspect = tv.player.infoSnapshot()["video-params/aspect"].flatMap(Double.init) ?? 16.0 / 9
+        guard aspect > 0.2, size.width > 0, size.height > 0 else { return CGRect(origin: .zero, size: size) }
+        if size.width / size.height > aspect {
+            let w = size.height * aspect
+            return CGRect(x: (size.width - w) / 2, y: 0, width: w, height: size.height)
         }
-        // tidy: no stray indentation or blank lines (608 pads lines to position them)
-        return raw.split(separator: "\n", omittingEmptySubsequences: true)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        let h = size.width / aspect
+        return CGRect(x: 0, y: (size.height - h) / 2, width: size.width, height: h)
     }
 
-    private func caption(_ text: String, height: CGFloat, width: CGFloat) -> some View {
+    /// Room kept free at the top: the toolbar, and the channel banner while it shows.
+    private var topClearance: CGFloat {
+        let banner = tv.bannerVisible || (theater && liftForControls)
+        return (liftForControls || banner ? (theater ? 24 : 60) : 0) + (banner ? 90 : 0)
+    }
+
+    /// Room kept free at the bottom for the controls while they show.
+    private var bottomClearance: CGFloat {
+        liftForControls ? (theater ? 150 : 132) : 0
+    }
+
+    private func caption(_ text: String, picture: CGRect) -> some View {
+        // About 4% of the picture's height (TVs use a little more), 15–42 pt
         Text(text)
-            .font(.system(size: max(16, min(40, height * 0.046)), weight: .semibold))
+            .font(.system(size: min(42, max(15, picture.height * 0.04)), weight: .medium))
             .multilineTextAlignment(.center)
-            .lineSpacing(2)
             .foregroundStyle(.white)
             // outline + soft shadow: readable on any picture without covering it with a box
             .shadow(color: .black.opacity(0.95), radius: 1, x: 0, y: 0)
             .shadow(color: .black.opacity(0.9), radius: 1.5, x: 0, y: 1)
             .shadow(color: .black.opacity(0.55), radius: 8, x: 0, y: 2)
-            .frame(maxWidth: min(1000, width * 0.8))
+            .frame(maxWidth: picture.width * 0.8)           // the broadcast's caption-safe area
             .fixedSize(horizontal: false, vertical: true)
     }
 }

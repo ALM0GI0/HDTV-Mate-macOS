@@ -622,9 +622,40 @@ def ttml_time(v):
     return None
 
 
+PERCENT_PAIR = re.compile(r"\s*(-?[\d.]+)%\s+(-?[\d.]+)%")
+
+
+def ttml_regions(doc):
+    """{region id: (edge, y)}: where each region puts its text. edge "top": the text hangs
+    from y; "bottom": it sits on y. y is a fraction of the picture's height."""
+    out = {}
+    for m in re.finditer(r"<region\b([^>]*)>", doc):
+        a = m.group(1)
+        rid = attr(a, "xml:id")
+        if not rid:
+            continue
+        o = PERCENT_PAIR.match(attr(a, "tts:origin") or "")
+        e = PERCENT_PAIR.match(attr(a, "tts:extent") or "")
+        top = float(o.group(2)) / 100 if o else 0.1
+        height = float(e.group(2)) / 100 if e else 0.8
+        align = attr(a, "tts:displayAlign") or "before"
+        if align == "after":
+            out[rid] = ("bottom", top + height)
+        elif align == "center":
+            mid = top + height / 2
+            out[rid] = ("top", mid) if mid < 0.5 else ("bottom", mid)
+        else:
+            out[rid] = ("top", top)
+    return out
+
+
 def ttml_captions(doc):
-    """[(begin, end, text, region)] from a TTML document (IMSC1 text profile)."""
+    """[(begin, end, text, (edge, y))] from a TTML document (IMSC1 text profile); the
+    placement is the one from ttml_regions, bottom of the safe area if there's none."""
     out = []
+    regions = ttml_regions(doc)
+    m = re.search(r"<(?:body|div)\b[^>]*\bregion=\"([^\"]*)\"", doc)
+    default = m.group(1) if m else None
     for m in re.finditer(r"<p\b([^>]*)>(.*?)</p>", doc, re.S):
         attrs, body = m.group(1), m.group(2)
         b, e = ttml_time(attr(attrs, "begin")), ttml_time(attr(attrs, "end"))
@@ -637,13 +668,16 @@ def ttml_captions(doc):
         lines = [" ".join(l.split()) for l in text.split("\n")]
         text = "\n".join(l for l in lines if l)
         if text:
-            out.append((b, e, text, attr(attrs, "region") or "bottom"))
+            rid = attr(attrs, "region") or default
+            place = regions.get(rid) or (("top", 0.1) if rid and "top" in rid.lower() else ("bottom", 0.9))
+            out.append((b, e, text, place))
     return out
 
 
 class CaptionTrack:
     """The service's caption track (IMSC1 TTML in fMP4 segments). Each caption is printed
-    once as `CAPTION: {"start", "end", "text", "region"}`, with times on the same clock as
+    once as `CAPTION: {"start", "end", "text", "region", "y"}` (region "top" or "bottom",
+    see ttml_regions), with times on the same clock as
     the video in the MPEG-TS the app plays (seconds, wrapped like TS timestamps), so the
     app can show it in sync with the picture, also when paused or rewound."""
     def __init__(self, tsi, info, wrap):
@@ -660,7 +694,7 @@ class CaptionTrack:
             return
         self.segs += 1
         for chunk in re.findall(rb"<tt\b.*?</tt>", data, re.S):
-            for b, e, text, region in ttml_captions(chunk.decode("utf-8", "replace")):
+            for b, e, text, (edge, y) in ttml_captions(chunk.decode("utf-8", "replace")):
                 key = (round(b, 2), text)
                 if key in self.seen:
                     continue
@@ -670,7 +704,7 @@ class CaptionTrack:
                     shift = b - (b % TS_WRAP)
                     b, e = b - shift, e - shift
                 print("CAPTION: " + json.dumps({"start": round(b, 3), "end": round(e, 3), "text": text,
-                                                "region": region}), file=sys.stderr, flush=True)
+                                                "region": edge, "y": round(y, 4)}), file=sys.stderr, flush=True)
 
 
 def stall_reason(now, tracks, gate, tracks_at):

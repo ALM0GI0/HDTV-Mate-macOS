@@ -152,7 +152,10 @@ struct CaptionCue {
     let start: Double
     let end: Double
     let text: String
+    /// Where the station put it: hanging from `y` (top) or sitting on it (bottom), as a
+    /// fraction of the picture's height.
     let top: Bool
+    let y: Double
 }
 
 /// Where new recordings are saved.
@@ -249,7 +252,7 @@ final class TVModel: ObservableObject {
     /// Closed captions on or off. The app draws them for both standards (CaptionOverlay).
     @Published var captionsOn = true
     /// Captions on both standards are drawn by the app, in one style: ATSC 1.0 from the
-    /// text mpv decodes from the video ("sub-text"), ATSC 3.0 from the station's caption
+    /// text mpv decodes from the video ("sub-text/ass"), ATSC 3.0 from the station's caption
     /// track (TTML, `captionCues`). (What mpv finds inside 3.0 video doesn't survive the
     /// repackaging and decodes as junk, so 3.0 uses the caption track.)
     var captionsAvailable: Bool { true }
@@ -1177,7 +1180,9 @@ final class TVModel: ObservableObject {
             if let d = line.dropFirst(9).data(using: .utf8),
                let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                let s = o["start"] as? Double, let e = o["end"] as? Double, let text = o["text"] as? String {
-                captionCues.append(CaptionCue(start: s, end: e, text: text, top: (o["region"] as? String) == "top"))
+                let top = (o["region"] as? String) == "top"
+                captionCues.append(CaptionCue(start: s, end: e, text: text, top: top,
+                                              y: (o["y"] as? Double) ?? (top ? 0.1 : 0.9)))
                 if captionCues.count > 4000 { captionCues.removeFirst(captionCues.count - 4000) }  // ~2 h
             }
             return

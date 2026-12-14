@@ -18,11 +18,11 @@ final class MPVPlayer {
     /// Playback details shown in the side panel. mpv pushes changes on its event
     /// thread; the UI reads a snapshot, so the main thread never waits on mpv.
     static let infoProperties: [String] = [
-        "video-params/w", "video-params/h", "video-params/gamma",
+        "video-params/w", "video-params/h", "video-params/aspect", "video-params/gamma",
         "estimated-vf-fps", "container-fps", "video-format", "hwdec-current",
         "frame-drop-count", "decoder-frame-drop-count",
         "audio-codec-name", "audio-params/channel-count", "audio-params/samplerate",
-        "time-pos", "pause", "sub-text", "track-list", "aid",
+        "time-pos", "pause", "sub-text/ass", "track-list", "aid",
     ]
     /// Observed as a node; its seekable range is stored as "buffer-start" / "buffer-end".
     private static let cacheStateID: UInt64 = 1000
@@ -63,7 +63,8 @@ final class MPVPlayer {
             // (ATSC 1.0 captions come from the first field only: StreamTap's
             // CaptionFieldFilter, since mpv doesn't pass "data_field" to the decoder.)
             // The app draws all captions itself (CaptionOverlay), so ATSC 1.0 and 3.0 look
-            // the same; mpv only decodes them and hands over the text ("sub-text").
+            // the same; mpv only decodes them and hands over the text and its position
+            // ("sub-text/ass").
             ("sub-visibility", "no"),
             ("ytdl", "no"),
             ("demuxer-lavf-probe-info", "auto"),
