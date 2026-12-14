@@ -34,6 +34,11 @@ struct HDTVMateApp: App {
         .defaultSize(width: 820, height: 480)
         .keyboardShortcut("l", modifiers: [.command, .option])
 
+        Window("Keyboard Shortcuts", id: "shortcuts") {
+            ShortcutsView()
+        }
+        .windowResizability(.contentSize)
+
         Settings {
             SettingsView().environmentObject(tv)
         }
@@ -47,6 +52,17 @@ struct TVCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {}
+        CommandGroup(replacing: .appInfo) {
+            Button("About HDTV Mate") { AboutPanel.show() }
+        }
+        CommandGroup(replacing: .help) {
+            Button("Keyboard Shortcuts") { openWindow(id: "shortcuts") }
+                .keyboardShortcut("/", modifiers: .command)
+            Button("Show Log") { openWindow(id: "log") }
+            Divider()
+            Button("HDTV Mate on GitHub") { NSWorkspace.shared.open(AboutPanel.repo) }
+            Button("Report a Problem…") { NSWorkspace.shared.open(AboutPanel.repo.appendingPathComponent("issues/new")) }
+        }
         SidebarCommands()
         CommandMenu("Channels") {
             Button("Previous Channel") { tv.step(-1) }
@@ -86,11 +102,13 @@ struct TVCommands: Commands {
             Button(tv.transport.paused ? "Play" : "Pause") { tv.togglePause() }
                 .keyboardShortcut("p", modifiers: .command)
                 .disabled(!tv.canTimeshift)
+            // ⌥⌘ arrows: plain ⌘← / ⌘→ belong to text fields (moving the cursor in search);
+            // while watching, the bare arrow keys skip too.
             Button("Back 10 Seconds") { tv.skip(-10) }
-                .keyboardShortcut(.leftArrow, modifiers: .command)
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
                 .disabled(!tv.canTimeshift)
             Button("Forward 30 Seconds") { tv.skip(30) }
-                .keyboardShortcut(.rightArrow, modifiers: .command)
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
                 .disabled(!tv.canTimeshift || !tv.transport.canSkipForward)
             Button("Go to Live") { tv.goLive() }
                 .keyboardShortcut("l", modifiers: .command)
@@ -116,7 +134,7 @@ struct TVCommands: Commands {
                 Picker("Audio Track", selection: Binding<Int?>(
                     get: { tv.audioTrackID },
                     set: { id in if let t = tv.audioTracks.first(where: { $0.id == id }) { tv.selectAudio(t) } })) {
-                    ForEach(tv.audioTracks) { t in Text(t.title).tag(Optional(t.id)) }
+                    ForEach(tv.audioTracks) { t in Text(t.detail.isEmpty ? t.title : "\(t.title) — \(t.detail)").tag(Optional(t.id)) }
                 }
             }
         }
@@ -207,5 +225,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         TVModel.shared.shutdown()
+    }
+}
+
+/// The About box, with credits for the open-source parts the app is built on.
+enum AboutPanel {
+    static let repo = URL(string: "https://github.com/ALM0GI0/HDTV-Mate-macOS")!
+
+    static func show() {
+        let body = NSMutableAttributedString()
+        let p = NSMutableParagraphStyle()
+        p.alignment = .center
+        p.paragraphSpacing = 6
+        func add(_ s: String, bold: Bool = false, link: URL? = nil) {
+            var a: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11, weight: bold ? .semibold : .regular),
+                .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: p,
+            ]
+            if let link = link { a[.link] = link }
+            body.append(NSAttributedString(string: s, attributes: a))
+        }
+        add("Over-the-air TV for the GTMedia HDTV Mate.\n")
+        add("github.com/ALM0GI0/HDTV-Mate-macOS\n\n", link: repo)
+        add("Built with\n", bold: true)
+        add("mpv (libmpv) · FFmpeg · libusb · Python\n")
+        add("Tuner driver based on cxd28xx (GPL-2.0)\n")
+        add("AC-4 decoding: ffmpeg-ac4 (ferrellsl)\n\n")
+        add("The app is MIT-licensed; the tuner driver is GPL-2.0.")
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: body])
+    }
+}
+
+/// Help › Keyboard Shortcuts.
+struct ShortcutsView: View {
+    private let groups: [(String, [(String, String)])] = [
+        ("Watching", [("Space", "Pause / play"), ("←  →", "Back 10 s / forward 30 s"), ("⌘L", "Go to live"),
+                      ("i  or  ⌘I", "Channel info"), ("⌃⌘F  or double-click", "Full screen"), ("Esc", "Leave full screen")]),
+        ("Channels", [("1 3 . 1", "Type a number to tune it"), ("⌘↑  ⌘↓", "Previous / next channel"), ("⌘[", "Last channel"),
+                      ("⌘D", "Add to / remove from favorites"), ("⇧⌘T", "Same station on ATSC 1.0 / 3.0")]),
+        ("Sound & recording", [("⇧⌘M", "Mute"), ("⌥⌘↑  ⌥⌘↓", "Volume up / down"), ("⇧⌘C", "Closed captions"),
+                               ("⌘R", "Record / stop recording")]),
+        ("Windows", [("⌥⌘G", "Program guide"), ("⌥⌘R", "Recordings"), ("⌥⌘I", "Signal details"), ("⌥⌘L", "Log"), ("⌘,", "Settings")]),
+    ]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ForEach(groups, id: \.0) { title, rows in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(title).font(.headline)
+                        VStack(spacing: 0) {
+                            ForEach(rows, id: \.1) { key, what in
+                                HStack {
+                                    Text(what)
+                                    Spacer()
+                                    Text(key)
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 5).fill(.quaternary))
+                                }
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 10)
+                                if rows.last?.1 != what { Divider() }
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 10).fill(.background.opacity(0.6)))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .frame(width: 460, height: 560)
     }
 }

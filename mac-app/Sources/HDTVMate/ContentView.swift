@@ -1,15 +1,17 @@
 import SwiftUI
 
-/// The TV window: channels on the left, the picture with its control bar in the middle,
-/// and (optionally) signal details on the right. In full screen ("theater") only the
-/// picture is left; moving the mouse brings the controls up over it.
+/// The TV window: channels on the left, the picture filling the rest edge to edge (under a
+/// transparent toolbar), and optionally signal details on the right. The controls float
+/// over the picture in a glass bar that fades away while you watch and comes back when the
+/// mouse moves. In full screen ("theater") only the picture is left.
 struct ContentView: View {
     @EnvironmentObject var tv: TVModel
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var columns: NavigationSplitViewVisibility = .all
+    @State private var columnsBeforeTheater: NavigationSplitViewVisibility = .all
     @State private var theater = false
-    @State private var controlsVisible = false
+    @State private var controlsVisible = true
     @State private var overControls = false
     @State private var hideControls: DispatchWorkItem?
     @State private var lastHover: CGPoint?
@@ -19,74 +21,51 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columns) {
             ChannelList()
-                .navigationSplitViewColumnWidth(min: 230, ideal: 270, max: 360)
+                .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 380)
         } detail: {
-          GeometryReader { g in
-            HStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    ZStack(alignment: .bottom) {
-                        PlayerArea(theater: theater, controlsVisible: controlsVisible, onDoubleClick: toggleTheater)
-                        if theater && controlsVisible {
-                            ControlBar(floating: true)
-                                .frame(maxWidth: 1100)
-                                .padding(.horizontal, 40)
-                                .padding(.bottom, 28)
-                                .onHover { inside in
-                                    overControls = inside
-                                    if inside { hideControls?.cancel() } else { pokeControls() }
+            GeometryReader { g in
+                HStack(spacing: 0) {
+                    stage(width: g.size.width)
+                    // only when there's room next to a usable picture (else it would squash it)
+                    if tv.signalDetailsShown && g.size.width >= 860 {
+                        SignalPanel(live: tv.live)
+                            .frame(width: 300)
+                            .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+                    }
+                }
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: tv.signalDetailsShown)
+                .overlay(alignment: .trailing) {
+                    // full screen, or a window too narrow for the panel: slide it over the picture
+                    if (theater && (peekInspector || tv.inspectorInTheater)) || (!theater && tv.signalDetailsShown && g.size.width < 860) {
+                        SignalPanel(live: tv.live)
+                            .frame(width: 300)
+                            .frame(maxHeight: .infinity)
+                            .background(.regularMaterial)
+                            .shadow(color: .black.opacity(0.4), radius: 16)
+                            .onHover { inside in
+                                if !inside && peekInspector {
+                                    withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { peekInspector = false }
                                 }
-                                .transition(.opacity)
-                        }
-                    }
-                    .onContinuousHover { phase in
-                        guard theater, case .active(let p) = phase else { return }
-                        // right edge: slide the signal details in (like the channel list on the left)
-                        if !tv.inspectorInTheater {
-                            if p.x >= g.size.width - 4, !peekInspector {
-                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { peekInspector = true }
-                            } else if peekInspector, p.x < g.size.width - 330 {
-                                withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { peekInspector = false }
                             }
-                        }
-                        // ignore sub-pixel jitter so the controls only appear when you actually move the mouse
-                        if let last = lastHover, abs(last.x - p.x) + abs(last.y - p.y) < 6 { return }
-                        lastHover = p
-                        pokeControls()
-                    }
-                    if !theater {
-                        Divider()
-                        ControlBar(floating: false)
+                            .transition(reduceMotion ? .opacity : .move(edge: .trailing))
                     }
                 }
-                // side panel (works on macOS 13; .inspector needs 14)
-                // only when there's room for it next to a usable picture (else it would push the window wider)
-                if tv.signalDetailsShown && g.size.width >= 680 {
-                    Divider()
-                    SignalPanel(live: tv.live)
-                        .frame(width: 290)
-                        .transition(reduceMotion ? .opacity : .move(edge: .trailing))
-                }
+                .frame(width: g.size.width, height: g.size.height)
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: tv.signalDetailsShown)
-            .overlay(alignment: .trailing) {
-                if theater && peekInspector && !tv.inspectorInTheater {
-                    SignalPanel(live: tv.live)
-                        .frame(width: 290)
-                        .frame(maxHeight: .infinity)
-                        .background(Color(nsColor: .windowBackgroundColor))
-                        .shadow(color: .black.opacity(0.35), radius: 12)
-                        .onHover { inside in
-                            if !inside { withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { peekInspector = false } }
-                        }
-                        .transition(reduceMotion ? .opacity : .move(edge: .trailing))
-                }
-            }
-            .frame(width: g.size.width, height: g.size.height)
-          }
+            .ignoresSafeArea(.container, edges: .top)
         }
-        .navigationTitle(tv.playing.map { "\($0.label)  \($0.name)" } ?? "HDTV Mate")
-        .navigationSubtitle(subtitle)
+        .navigationTitle("")
+        .preferredColorScheme(.dark)          // the TV window is always dark, like a cinema
         .toolbar { toolbar }
+        .toolbarBackground(.hidden, for: .windowToolbar)
+        .background(WindowAccessor { w in
+            // The TV window is always dark: it frames a picture, like a cinema.
+            if w.appearance?.name != .darkAqua { w.appearance = NSAppearance(named: .darkAqua) }
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            w.backgroundColor = .black
+            MainWindow.adopt(w)
+        })
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)) { n in
             // Full screen from the green button, the menu or a double-click is always theater,
             // switched on before macOS starts the animation so no title bar comes along.
@@ -124,16 +103,70 @@ struct ContentView: View {
             openWindow(id: which.rawValue)
             tv.sheet = nil
         }
-        .onChange(of: tv.transport.paused) { _ in if theater { pokeControls() } }
+        .onChange(of: tv.transport.paused) { _ in pokeControls() }
+        .onChange(of: tv.playerState) { _ in pokeControls() }
+        .onChange(of: tv.pokeCount) { _ in pokeControls() }
         .onAppear {
             tv.toggleFullScreen = { toggleTheater() }
             tv.resumeIfNeeded()
+            pokeControls()
         }
     }
 
-    private var subtitle: String {
-        guard let ch = tv.playing else { return "" }
-        return ch.nowAndNext(tv.now).0?.title ?? "ATSC \(ch.std) · RF \(ch.rf)"
+    // MARK: - The picture and what floats over it
+
+    private func stage(width: CGFloat) -> some View {
+        ZStack(alignment: .bottom) {
+            PlayerArea(theater: theater, chromeVisible: showChrome, onDoubleClick: toggleTheater)
+            // keeps the toolbar and the controls readable on bright pictures
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: theater ? 120 : 110)
+                Spacer(minLength: 0)
+                LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 150)
+            }
+            .opacity(showChrome ? 1 : 0)
+            .allowsHitTesting(false)
+            if showChrome {
+                ControlBar(theater: theater)
+                    .frame(maxWidth: theater ? 1040 : 880)
+                    .padding(.horizontal, theater ? 40 : 18)
+                    .padding(.bottom, theater ? 30 : 16)
+                    .onHover { inside in
+                        overControls = inside
+                        if inside { hideControls?.cancel() } else { scheduleHide(after: theater ? 2.5 : 3.5) }
+                    }
+                    .transition(.opacity.combined(with: .offset(y: reduceMotion ? 0 : 8)))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: showChrome)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let p):
+                if theater && !tv.inspectorInTheater {
+                    // right edge: slide the signal details in (like the channel list on the left)
+                    if p.x >= width - 4, !peekInspector {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { peekInspector = true }
+                    } else if peekInspector, p.x < width - 330 {
+                        withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { peekInspector = false }
+                    }
+                }
+                // Only a real move shows the controls: ignore jitter, and the "re-enter" events
+                // macOS sends when the controls fade out from under a pointer that's standing still.
+                if let last = lastHover, abs(last.x - p.x) + abs(last.y - p.y) < 6 { return }
+                lastHover = p
+                pokeControls()
+            case .ended:
+                // leaving the picture (e.g. into the channel list): fade the controls soon
+                if !theater && !overControls { scheduleHide(after: 0.8) }
+            }
+        }
+    }
+
+    /// Controls, top scrim and title are up: mouse moved recently, paused, or nothing playing.
+    private var showChrome: Bool {
+        controlsVisible || tv.transport.paused || tv.playerState != .playing
     }
 
     @ToolbarContentBuilder
@@ -160,14 +193,16 @@ struct ContentView: View {
             } label: {
                 Label("Scan", systemImage: "antenna.radiowaves.left.and.right")
             }
-            .disabled(tv.scanning || !tv.driverOK)
-            .help("Scan for channels")
+            .disabled(tv.scanning || !tv.driverOK || !tv.tunerConnected)
+            .help(tv.tunerConnected ? "Scan for channels" : "Plug in the HDTV Mate to scan")
             Toggle(isOn: $tv.showInspector) {
-                Label("Signal Details", systemImage: "sidebar.right")
+                Label("Signal Details", systemImage: "waveform.path.ecg.rectangle")
             }
             .help("Show or hide signal details (⌥⌘I)")
         }
     }
+
+    // MARK: - Full screen
 
     /// Double-click the video, the full screen button, the green button, ⌃⌘F or Esc all just
     /// ask macOS; the will-enter / will-exit notifications switch the picture-only view on
@@ -177,6 +212,8 @@ struct ContentView: View {
     }
 
     private func enterTheater() {
+        columnsBeforeTheater = columns
+        overControls = false
         withAnimation(.easeInOut(duration: 0.2)) {
             theater = true
             columns = .detailOnly
@@ -189,27 +226,34 @@ struct ContentView: View {
     private func leaveTheater() {
         hideControls?.cancel()
         lastHover = nil
+        overControls = false
         withAnimation(.easeInOut(duration: 0.2)) {
             theater = false
-            controlsVisible = false
-            columns = .all
+            columns = columnsBeforeTheater
         }
         tv.isTheater = false
         peekInspector = false
+        pokeControls()
     }
 
-    /// In full screen the controls appear when the mouse moves and fade after a moment,
-    /// unless the pointer is on them or the picture is paused.
+    // MARK: - Showing and hiding the controls
+
+    /// Show the controls; they fade after a few seconds unless the pointer is on them or the
+    /// picture is paused.
     private func pokeControls() {
         if !controlsVisible { withAnimation(.easeOut(duration: 0.15)) { controlsVisible = true } }
+        scheduleHide(after: theater ? 2.5 : 3.5)
+    }
+
+    private func scheduleHide(after seconds: Double) {
         hideControls?.cancel()
         let work = DispatchWorkItem {
-            guard !overControls, !tv.transport.paused else { return }
-            withAnimation(.easeIn(duration: 0.3)) { controlsVisible = false }
-            NSCursor.setHiddenUntilMouseMoves(true)
+            guard !overControls, !tv.transport.paused, tv.playerState == .playing else { return }
+            withAnimation(.easeIn(duration: 0.35)) { controlsVisible = false }
+            if theater { NSCursor.setHiddenUntilMouseMoves(true) }
         }
         hideControls = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 }
 
@@ -228,5 +272,31 @@ enum FullScreenChrome {
     static func isTitlebarStrip(_ w: NSWindow) -> Bool {
         let cls = String(describing: type(of: w))
         return cls.contains("FullScreen") || cls.contains("Titlebar") || cls.contains("ToolbarFull")
+    }
+}
+
+/// The TV window's close button quits the app (asking first while recording), so sound or a
+/// recording never keeps going after the TV window is gone. ⌘W and the menu land on
+/// `willClose`, which quits too.
+enum MainWindow {
+    private static weak var window: NSWindow?
+    private static var observer: Any?
+
+    static func adopt(_ w: NSWindow) {
+        guard window !== w else { return }
+        window = w
+        if let close = w.standardWindowButton(.closeButton) {
+            close.target = QuitTarget.shared
+            close.action = #selector(QuitTarget.quit)
+        }
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+        observer = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+            NSApp.terminate(nil)
+        }
+    }
+
+    final class QuitTarget: NSObject {
+        static let shared = QuitTarget()
+        @objc func quit() { NSApp.terminate(nil) }
     }
 }

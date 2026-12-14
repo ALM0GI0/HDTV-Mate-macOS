@@ -13,42 +13,65 @@ struct SettingsView: View {
                 .tabItem { Label("Tuner", systemImage: "antenna.radiowaves.left.and.right") }
         }
         // Flexible size: the window can be resized and each tab scrolls when it's taller than the window.
-        .frame(minWidth: 500, idealWidth: 580, maxWidth: 900, minHeight: 360, idealHeight: 520, maxHeight: .infinity)
+        .frame(minWidth: 520, idealWidth: 600, maxWidth: 900, minHeight: 380, idealHeight: 500, maxHeight: .infinity)
     }
+}
+
+/// A colored rounded-square icon, like System Settings rows.
+struct SettingsIcon: View {
+    let name: String
+    let color: Color
+    init(_ name: String, _ color: Color) { self.name = name; self.color = color }
+
+    var body: some View {
+        Image(systemName: name)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 22, height: 22)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(color.gradient))
+    }
+}
+
+private func row(_ title: String, _ icon: String, _ color: Color) -> some View {
+    Label { Text(title) } icon: { SettingsIcon(icon, color) }
 }
 
 private struct GeneralSettings: View {
     @EnvironmentObject var tv: TVModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Form {
             Section {
-                Toggle("Resume the last channel when the app opens", isOn: $tv.resumeOnLaunch)
-                Toggle("Show encrypted (DRM) channels in the list", isOn: $tv.showDRM)
+                Toggle(isOn: $tv.resumeOnLaunch) { row("Resume the last channel when the app opens", "play.fill", .blue) }
+                Toggle(isOn: $tv.showDRM) { row("Show encrypted (DRM) channels in the list", "lock.fill", .gray) }
             } header: {
                 Text("Playback")
             } footer: {
                 Text("Encrypted channels can't be played; hiding them keeps the list tidy.")
             }
             Section {
-                Picker("Keep up to", selection: $tv.timeshiftMinutes) {
+                Picker(selection: $tv.timeshiftMinutes) {
                     Text("Off").tag(0)
                     Text("30 minutes").tag(30)
                     Text("1 hour").tag(60)
                     Text("2 hours").tag(120)
-                }
+                } label: { row("Keep up to", "gobackward", .orange) }
             } header: {
                 Text("Pause & Rewind")
             } footer: {
                 Text(tv.timeshiftMinutes == 0
                      ? "Live TV can't be paused."
-                     : "The channel you're watching is kept on disk (up to about \(max(1, tv.timeshiftMinutes * 9 / 60)) GB) so you can pause, rewind and catch up. It's cleared when you change channels. Space pauses, ← and → skip back 10 s and forward 30 s.")
+                     : "The channel you're watching is kept on disk so you can pause, rewind and catch up: up to about \(String(format: "%.1f", Double(tv.timeshiftMinutes) * Double(TVModel.timeshiftBytesPerMinute) / 1e9)) GB, and as much again while paused. It's shortened if the disk is nearly full, and cleared when you change channels.")
             }
-            Section("Keyboard") {
-                LabeledContent("Pick a channel", value: "Type its number, e.g. 13.1")
-                LabeledContent("Last channel", value: "⌘[")
-                LabeledContent("Channel info", value: "i or ⌘I")
-                LabeledContent("Full screen", value: "Double-click the picture")
+            Section {
+                LabeledContent {
+                    Button("Show All…") { openWindow(id: "shortcuts") }
+                } label: {
+                    row("Keyboard shortcuts", "keyboard", .purple)
+                }
+            } footer: {
+                Text("Type a channel number (like 13.1) to tune it. Space pauses, ← and → skip, double-click the picture for full screen.")
             }
         }
         .formStyle(.grouped)
@@ -63,11 +86,11 @@ private struct RecordingSettings: View {
         let (dir, fellBack) = tv.recordingFolder()
         Form {
             Section {
-                Picker("Save recordings to", selection: $tv.recordPlace) {
+                Picker(selection: $tv.recordPlace) {
                     Text("Movies folder").tag(RecordPlace.movies)
                     Text("SD card in the HDTV Mate").tag(RecordPlace.tunerCard)
                     Text("Another folder").tag(RecordPlace.folder)
-                }
+                } label: { row("Save recordings to", "externaldrive.fill", .blue) }
                 if tv.recordPlace == .folder {
                     LabeledContent("Folder") {
                         HStack {
@@ -111,13 +134,12 @@ private struct RecordingSettings: View {
                 }
             }
             Section {
-                Picker("Format", selection: $tv.recordFormat) {
+                Picker(selection: $tv.recordFormat) {
                     Text("MP4").tag("mp4")
                     Text("TS (as broadcast)").tag("ts")
-                }
-                .pickerStyle(.segmented)
+                } label: { row("Format", "film.fill", .pink) }
                 if tv.recordFormat == "mp4" {
-                    Toggle("Convert MPEG-2 channels so they play in QuickTime", isOn: $tv.convertMPEG2)
+                    Toggle(isOn: $tv.convertMPEG2) { row("Convert MPEG-2 channels so they play in QuickTime", "wand.and.stars", .indigo) }
                 }
             } header: {
                 Text("Format")
@@ -152,10 +174,10 @@ private struct TunerSettings: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("In use") {
+                LabeledContent {
                     Text(tv.hasStockFirmware ? "Stock HDTV Mate firmware (imported)"
                          : (TVModel.bundledStockFirmware ? "Stock HDTV Mate firmware (built in)" : "Generic IT9303 firmware"))
-                }
+                } label: { row("Firmware in use", "cpu", .teal) }
                 Button("Import Firmware from APK…") {
                     let panel = NSOpenPanel()
                     panel.allowsMultipleSelection = false
@@ -170,10 +192,10 @@ private struct TunerSettings: View {
                 Text("The stock firmware from GTMEDIA's Android app gives slightly better ATSC 3.0 reception. Pick the HDTVPlayer .apk (or liba3_phy_sony.so) to import it.")
             }
             Section {
-                LabeledContent("AC-4 decoder") {
+                LabeledContent {
                     Text(tv.ac4BuiltIn ? "Built in" : (tv.hasAC4 ? "Installed" : "Not installed"))
                         .foregroundStyle(tv.hasAC4 ? Color.primary : Color.orange)
-                }
+                } label: { row("AC-4 decoder", "speaker.wave.3.fill", .green) }
                 if !tv.ac4BuiltIn {
                     Button(tv.hasAC4 ? "Rebuild AC-4 Decoder" : "Install AC-4 Decoder") { tv.installAC4() }
                         .disabled(tv.setupBusy || !tv.driverOK)

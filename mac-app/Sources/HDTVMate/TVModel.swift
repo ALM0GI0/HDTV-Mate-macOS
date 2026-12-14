@@ -23,10 +23,16 @@ struct Channel: Codable, Identifiable, Hashable {
     var isATSC3: Bool { std == "3.0" }
     var isDRM: Bool { drm ?? false }
 
+    /// The show on now and the next one. One pass, no sorting: this runs for every row of
+    /// the channel list on every redraw.
     func nowAndNext(_ date: Date = Date()) -> (EPGEvent?, EPGEvent?) {
         let t = date.timeIntervalSince1970
-        let ev = (epg ?? []).sorted { $0.start < $1.start }
-        return (ev.first { $0.start <= t && t < $0.end }, ev.first { $0.start > t })
+        var now: EPGEvent?, next: EPGEvent?
+        for e in epg ?? [] {
+            if e.start <= t && t < e.end { now = e }
+            else if e.start > t, next.map({ e.start < $0.start }) ?? true { next = e }
+        }
+        return (now, next)
     }
 }
 
@@ -42,12 +48,13 @@ struct Stats {
     var locked: Bool { flags.hasSuffix("L") }
 }
 
+/// One second of signal readings; nil where the driver didn't report a value.
 struct StatPoint: Identifiable {
     let id = UUID()
     let time: Date
-    let rf: Double
-    let snr: Double
-    let mbps: Double
+    let rf: Double?
+    let snr: Double?
+    let mbps: Double?
 }
 
 /// What mpv is actually playing, formatted for the side panel.
@@ -239,8 +246,9 @@ final class TVModel: ObservableObject {
     /// Tracks of the channel being watched, and the one playing.
     @Published var audioTracks: [AudioTrack] = []
     @Published var audioTrackID: Int?
-    /// Language to prefer on ATSC 3.0 (the last one picked); "" = the station's main track.
-    private var preferredAudioLang = ""
+    /// ATSC 1.0 track picked per channel (mpv track id), so the choice sticks for that
+    /// channel only; other channels start in the Mac's language.
+    private var pickedAID: [String: Int] = [:]
     /// ATSC 3.0 track picked per channel (TSI), so the choice sticks when you come back.
     private var pickedTSI: [String: Int] = [:]
     private var lastTrackListJSON: String?
@@ -284,6 +292,12 @@ final class TVModel: ObservableObject {
     }
     /// Mounted SD card in the HDTV Mate's own slot, if any.
     @Published var tunerCardURL: URL?
+    /// Its free space, refreshed every 30 s (not asked of the disk on every redraw).
+    @Published private(set) var cardFreeBytes: Int64?
+    /// A channel the Guide window should scroll to ("Show in Guide").
+    @Published var guideFocus: String?
+    /// Bumped by keyboard actions (pause, skip, channel digits) so the controls show up.
+    @Published private(set) var pokeCount = 0
     @Published var recordSpace: RecordSpace?
     private var recordTimer: Timer?
     private var recordingPartStart: Date?
@@ -423,6 +437,7 @@ final class TVModel: ObservableObject {
         clock = TVModel.commonTimer(30) { [weak self] in
             self?.now = Date()
             self?.maybeRefreshGuide()
+            self?.updateCardFree()
         }
         player.onPlaybackStart = { [weak self] in
             guard let self = self, self.playing != nil else { return }
@@ -536,6 +551,7 @@ final class TVModel: ObservableObject {
             return
         }
         player.set("pause", paused ? "no" : "yes")
+        pokeCount += 1
         soonRefresh()
     }
 
@@ -545,6 +561,7 @@ final class TVModel: ObservableObject {
         var from = t.pos
         if let last = seekTarget, Date().timeIntervalSince(last.at) < 1.5 { from = last.time }
         if seconds > 0 && t.end - from < 2 { return }
+        pokeCount += 1
         seek(to: from + seconds)
     }
 
@@ -833,10 +850,10 @@ final class TVModel: ObservableObject {
             if recordingURL != nil, !confirmStopRecording("Changing the audio track") { return }
             stopRecording()
             pickedTSI[ch.id] = t.id
-            preferredAudioLang = t.role.lowercased() == "main" ? "" : t.lang
             audioTrackID = t.id
             play(ch, force: true)
         } else {
+            pickedAID[ch.id] = t.id
             player.set("aid", String(t.id))
             audioTrackID = t.id
         }
@@ -921,7 +938,7 @@ final class TVModel: ObservableObject {
         segmentsLostAt = nil
         berBadCount = 0
         cancelChannelEntry()
-        showBanner(for: 6)
+        hideBanner()
         tap = nil
         timeshift = nil
         status = "Tuning RF \(ch.rf) (\(TVModel.mhz(ch.rf)) MHz)…"
@@ -945,7 +962,6 @@ final class TVModel: ObservableObject {
         let cmd: String
         if ch.isATSC3 {
             cmd = "cd \(d) && ./hdtvmate tune \(ch.rf) -w - | python3 tools/atsc3play.py --service \(shq(ch.vchan)) --rf \(ch.rf) --play --mux-out /dev/stdout"
-                + (preferredAudioLang.isEmpty ? "" : " --lang \(shq(preferredAudioLang))")
                 + (pickedTSI[ch.id].map { " --audio-tsi \($0)" } ?? "")
         } else {
             let map = ch.program.map { "-map 0:p:\($0)" } ?? "-map 0"
@@ -957,6 +973,9 @@ final class TVModel: ObservableObject {
         player.set("deinterlace", ch.isATSC3 ? "no" : "yes")
         player.set("sub-visibility", captionsOn && !ch.isATSC3 ? "yes" : "no")
         player.set("pause", "no")
+        // A track number picked on another channel must not carry over (mpv keeps "aid"
+        // between streams): use this channel's own pick, else the Mac's language.
+        player.set("aid", ch.isATSC3 ? "auto" : (pickedAID[ch.id].map(String.init) ?? "auto"))
         timeshift = nil
         activeTimeshiftMinutes = timeshiftMinutesThatFit()
         player.configureTimeshift(minutes: activeTimeshiftMinutes, dir: TVModel.timeshiftDir)
@@ -1044,8 +1063,11 @@ final class TVModel: ObservableObject {
             loadChannels()
             if scanCancelled {
                 showNotice("Scan cancelled.")
-            } else if scanMessage.hasPrefix("HDTV Mate not found") {
-                showNotice(scanMessage, kind: .error)
+            } else if code != 0 {
+                // tvui.py keeps the channel list as it was when a scan fails:
+                // 2 = tuner not found, 4 = unplugged during the scan, 1 = nothing found / other
+                showNotice(scanMessage.isEmpty || scanMessage.hasPrefix("Starting") ? "The scan didn't finish. Your channels are unchanged." : scanMessage,
+                           kind: code == 1 ? .warning : .error)
             } else {
                 let n = channels.count
                 showNotice(n == 0 ? "No channels found. Check the antenna and try again."
@@ -1172,7 +1194,7 @@ final class TVModel: ObservableObject {
         if weakSignal != wasWeak, videoStarted {
             appendLog("[app] weak-signal warning \(weakSignal ? "on" : "off") (SNR \(s.snr.map { String($0) } ?? "?"), BER \(s.ber.map { String($0) } ?? "-"), locked \(s.locked))")
         }
-        history.append(StatPoint(time: Date(), rf: s.rf ?? 0, snr: s.snr ?? 0, mbps: s.mbps ?? 0))
+        history.append(StatPoint(time: Date(), rf: s.rf, snr: s.snr, mbps: s.mbps))
         if history.count > 300 { history.removeFirst(history.count - 300) }
         if let ch = playing {
             status = "ATSC \(ch.std) · RF \(ch.rf) (\(TVModel.mhz(ch.rf)) MHz) · \(s.locked ? "locked" : "searching") · \(s.t) s"
@@ -1498,10 +1520,18 @@ final class TVModel: ObservableObject {
     func refreshTunerCard() {
         let found: URL? = tunerConnected ? TunerCard.mountedVolume() : nil
         if found != tunerCardURL { tunerCardURL = found }
+        updateCardFree()
         if found != nil, recordPlace == .movies, !UserDefaults.standard.bool(forKey: "askedTunerCard") {
             UserDefaults.standard.set(true, forKey: "askedTunerCard")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.offerTunerCard() }
         }
+    }
+
+    func updateCardFree() {
+        let free = tunerCardURL.flatMap { TunerCard.freeBytes(at: $0) }
+        // round to 100 MB so a recording in progress doesn't redraw the window every 30 s for nothing
+        let rounded = free.map { $0 / 100_000_000 * 100_000_000 }
+        if rounded != cardFreeBytes { cardFreeBytes = rounded }
     }
 
     private func offerTunerCard() {

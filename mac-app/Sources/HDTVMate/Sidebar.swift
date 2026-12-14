@@ -17,20 +17,20 @@ struct ChannelList: View {
         let favs = all.filter { tv.favorites.contains($0.id) }
         List(selection: $selection) {
             if !favs.isEmpty {
-                Section("Favorites") {
-                    ForEach(favs) { ch in row(ch) }
-                }
+                Section { ForEach(favs) { ch in row(ch) } } header: { SectionHeader(title: "Favorites", icon: "star.fill") }
             }
             ForEach(["3.0", "1.0"], id: \.self) { std in
                 let list = all.filter { $0.std == std && !tv.favorites.contains($0.id) }
                 if !list.isEmpty {
-                    Section(std == "3.0" ? "ATSC 3.0 · NextGen TV" : "ATSC 1.0") {
+                    Section {
                         ForEach(list) { ch in row(ch) }
+                    } header: {
+                        SectionHeader(title: std == "3.0" ? "NextGen TV · ATSC 3.0" : "ATSC 1.0", icon: std == "3.0" ? "sparkles" : "antenna.radiowaves.left.and.right")
                     }
                 }
             }
         }
-        .searchable(text: $query, placement: .sidebar, prompt: "Search channels and shows")
+        .searchable(text: $query, placement: .sidebar, prompt: "Channels and shows")
         .onChange(of: selection) { id in tuneSoon(id) }
         .onChange(of: tv.playing?.id) { id in
             pendingTune?.cancel()
@@ -48,6 +48,11 @@ struct ChannelList: View {
             } else if all.isEmpty && !query.isEmpty {
                 EmptyState(title: "No Results", systemImage: "magnifyingglass",
                            message: "No channel or show matches “\(query)”.") { EmptyView() }
+            } else if all.isEmpty {
+                EmptyState(title: "Only Encrypted Channels", systemImage: "lock",
+                           message: "Every channel found is encrypted (DRM) and can't be played.") {
+                    Button("Show Them Anyway") { tv.showDRM = true }
+                }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { SidebarFooter() }
@@ -71,7 +76,8 @@ struct ChannelList: View {
     @ViewBuilder
     private func row(_ ch: Channel) -> some View {
         let fav = tv.favorites.contains(ch.id)
-        ChannelRow(ch: ch, now: tv.now, favorite: fav, playing: tv.playing?.id == ch.id)
+        ChannelRow(ch: ch, now: tv.now, favorite: fav, playing: tv.playing?.id == ch.id,
+                   paused: tv.transport.paused, toggleFavorite: { tv.toggleFavorite(ch) })
             .tag(ch.id)
             .contextMenu {
                 Button("Watch") { tv.play(ch) }.disabled(ch.isDRM)
@@ -80,8 +86,24 @@ struct ChannelList: View {
                 }
                 Divider()
                 Button(fav ? "Remove from Favorites" : "Add to Favorites") { tv.toggleFavorite(ch) }
-                Button("Show in Guide") { openWindow(id: "guide") }
+                Button("Show in Guide") {
+                    tv.guideFocus = ch.id
+                    openWindow(id: "guide")
+                }
+                .disabled(ch.isATSC3)
             }
+    }
+}
+
+private struct SectionHeader: View {
+    let title: String
+    let icon: String
+
+    var body: some View {
+        Label(title, systemImage: icon)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .labelStyle(.titleAndIcon)
     }
 }
 
@@ -90,50 +112,58 @@ struct ChannelRow: View {
     let now: Date
     let favorite: Bool
     let playing: Bool
+    var paused = false
+    var toggleFavorite: () -> Void = {}
+    @State private var hover = false
 
     var body: some View {
         let event = ch.nowAndNext(now).0
-        HStack(alignment: .center, spacing: 10) {
-            Text(ch.label)
-                .font(.system(.body, design: .rounded).weight(.semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .frame(minWidth: 44, alignment: .leading)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(ch.name).fontWeight(.medium).lineLimit(1)
+        HStack(alignment: .center, spacing: 11) {
+            ChannelTile(ch: ch, size: CGSize(width: 46, height: 34))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(ch.label)
+                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Text(ch.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     if ch.isDRM {
-                        Image(systemName: "lock.fill").font(.caption2).foregroundStyle(.secondary)
+                        Image(systemName: "lock.fill").font(.system(size: 9)).foregroundStyle(.secondary)
                             .accessibilityLabel("Encrypted")
-                    }
-                    if favorite {
-                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(.orange)
-                            .accessibilityLabel("Favorite")
                     }
                 }
                 if let e = event {
                     Text(e.title.isEmpty ? "Untitled" : e.title)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    ProgressView(value: min(1, max(0, (now.timeIntervalSince1970 - e.start) / max(1, e.dur))))
-                        .progressViewStyle(.linear)
-                        .controlSize(.mini)
-                        .frame(maxWidth: 140)
-                        .accessibilityHidden(true)
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                    ProgressCapsule(value: (now.timeIntervalSince1970 - e.start) / max(1, e.dur), height: 2.5,
+                                    tint: playing ? Color.accentColor : .primary.opacity(0.45), track: .primary.opacity(0.1))
+                        .frame(maxWidth: 150)
                 } else {
-                    Text(ch.isDRM ? "Encrypted · RF \(ch.rf)" : "RF \(ch.rf)")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(ch.isDRM ? "Encrypted · can't be played" : (ch.isATSC3 ? "NextGen TV · RF \(ch.rf)" : "RF \(ch.rf)"))
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                    Color.clear.frame(height: 2.5)       // same height as rows with a guide
                 }
             }
             Spacer(minLength: 0)
             if playing {
-                Image(systemName: "speaker.wave.2.fill").font(.caption).foregroundStyle(Color.accentColor)
-                    .accessibilityLabel("Playing")
+                PlayingIndicator(paused: paused)
+            } else if favorite || hover {
+                Button(action: toggleFavorite) {
+                    Image(systemName: favorite ? "star.fill" : "star")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(favorite ? Color.yellow : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(favorite ? "Remove from favorites" : "Add to favorites")
+                .accessibilityLabel(favorite ? "Remove from favorites" : "Add to favorites")
             }
         }
-        .padding(.vertical, 3)
-        .opacity(ch.isDRM ? 0.6 : 1)
+        .padding(.vertical, 4)
+        .opacity(ch.isDRM ? 0.55 : 1)
+        .onHover { hover = $0 }
         .help(ch.isDRM ? "Encrypted (DRM): this channel can't be played." : "ATSC \(ch.std) · RF \(ch.rf) (\(TVModel.mhz(ch.rf)) MHz)")
         .accessibilityElement(children: .combine)
+        .accessibilityAction(named: favorite ? "Remove from favorites" : "Add to favorites", toggleFavorite)
     }
 }
 
@@ -142,8 +172,7 @@ struct SidebarFooter: View {
     @EnvironmentObject var tv: TVModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Divider()
+        VStack(alignment: .leading, spacing: 8) {
             if tv.scanning {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -159,27 +188,35 @@ struct SidebarFooter: View {
                 }
             }
             HStack(spacing: 6) {
-                Image(systemName: tv.tunerConnected ? "checkmark.circle.fill" : "cable.connector.slash")
-                    .foregroundStyle(tv.tunerConnected ? Color.green : Color.secondary)
-                Text(tv.tunerConnected ? "HDTV Mate connected" : "No tuner connected")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            .accessibilityElement(children: .combine)
-            .help(tv.tunerConnected ? "The HDTV Mate is plugged in" : "Plug in the HDTV Mate USB tuner")
-            if let card = tv.tunerCardURL {
-                HStack(spacing: 6) {
-                    Image(systemName: "sdcard").foregroundStyle(.secondary)
-                    Text("SD card" + (TunerCard.freeBytes(at: card).map { " · \(ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)) free" } ?? ""))
-                        .font(.caption).foregroundStyle(.secondary)
+                chip(icon: tv.tunerConnected ? "dot.radiowaves.left.and.right" : "cable.connector.slash",
+                     text: tv.tunerConnected ? "Tuner ready" : "No tuner",
+                     color: tv.tunerConnected ? Color(red: 0.3, green: 0.85, blue: 0.45) : .secondary)
+                    .help(tv.tunerConnected ? "The HDTV Mate is plugged in" : "Plug in the HDTV Mate USB tuner")
+                if tv.tunerCardURL != nil, let free = tv.cardFreeBytes {
+                    chip(icon: "sdcard", text: ByteCountFormatter.string(fromByteCount: free, countStyle: .file) + " free", color: .secondary)
+                        .help("Free space on the SD card in the HDTV Mate")
                 }
-                .accessibilityElement(children: .combine)
+                Spacer(minLength: 0)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.bottom, 10)
+        .padding(.vertical, 10)
         .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func chip(icon: String, text: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon).foregroundStyle(color)
+            Text(text).foregroundStyle(.secondary)
+        }
+        .font(.system(size: 11, weight: .medium))
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(.primary.opacity(0.06)))
+        .accessibilityElement(children: .combine)
     }
 }
 

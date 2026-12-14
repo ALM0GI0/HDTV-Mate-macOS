@@ -14,8 +14,20 @@ struct GuideView: View {
     }
 
     static let span: TimeInterval = 3 * 3600
-    static let rowHeight: CGFloat = 52
-    static let channelWidth: CGFloat = 170
+    static let rowHeight: CGFloat = 58
+    static let channelWidth: CGFloat = 196
+
+    private static let dayFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEEEMMMd")
+        return f
+    }()
+    /// "Sun 10:30 PM" or "Sun 22:30", following the Mac's clock setting.
+    private static let dayTimeFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEEjmm")
+        return f
+    }()
 
     /// The half hour at or before `d`.
     static func slot(_ d: Date) -> Date {
@@ -84,9 +96,7 @@ struct GuideView: View {
     }
 
     private var dayTitle: String {
-        let f = DateFormatter()
-        f.dateFormat = Calendar.current.isDateInToday(windowStart) ? "'Today'" : "EEEE, MMM d"
-        return f.string(from: windowStart)
+        Calendar.current.isDateInToday(windowStart) ? "Today" : GuideView.dayFormat.string(from: windowStart)
     }
 
     private var guideStatus: String {
@@ -103,24 +113,48 @@ struct GuideView: View {
         GeometryReader { g in
             let width = max(200, g.size.width - GuideView.channelWidth)
             let perSecond = width / GuideView.span
-            ScrollView(.vertical) {
-                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    Section {
-                        ForEach(rows) { ch in
-                            HStack(spacing: 0) {
-                                channelCell(ch)
-                                programs(ch, perSecond: perSecond, width: width)
+            VStack(spacing: 0) {
+                // the time ruler stays put above the scrolling rows
+                ruler(perSecond: perSecond, width: width)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(rows) { ch in
+                                HStack(spacing: 0) {
+                                    channelCell(ch)
+                                    programs(ch, perSecond: perSecond, width: width)
+                                }
+                                .frame(height: GuideView.rowHeight)
+                                .background(rowBackground(ch))
+                                .id(ch.id)
+                                Divider().opacity(0.5)
                             }
-                            .frame(height: GuideView.rowHeight)
-                            .background(tv.playing?.id == ch.id ? Color.accentColor.opacity(0.07) : Color.clear)
-                            Divider()
                         }
-                    } header: {
-                        ruler(perSecond: perSecond, width: width)
+                        .overlay(alignment: .topLeading) { nowLine(perSecond: perSecond) }
                     }
+                    .onAppear { scrollToFocus(proxy) }
+                    .onChange(of: tv.guideFocus) { _ in scrollToFocus(proxy) }
                 }
-                .overlay(alignment: .topLeading) { nowLine(perSecond: perSecond) }
             }
+        }
+    }
+
+    private func rowBackground(_ ch: Channel) -> Color {
+        if focused == ch.id { return Color.accentColor.opacity(0.14) }
+        return tv.playing?.id == ch.id ? Color.accentColor.opacity(0.07) : Color.clear
+    }
+
+    @State private var focused: String?
+
+    /// "Show in Guide" from the channel list: scroll to that channel and highlight it briefly.
+    private func scrollToFocus(_ proxy: ScrollViewProxy) {
+        guard let id = tv.guideFocus else { return }
+        tv.guideFocus = nil
+        windowStart = GuideView.slot(Date())
+        DispatchQueue.main.async {
+            withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
+            focused = id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { withAnimation { if focused == id { focused = nil } } }
         }
     }
 
@@ -147,23 +181,25 @@ struct GuideView: View {
     private func nowLine(perSecond: CGFloat) -> some View {
         let offset = tv.now.timeIntervalSince(windowStart)
         if offset >= 0 && offset <= GuideView.span {
-            Rectangle().fill(Color.red.opacity(0.8))
-                .frame(width: 2)
+            VStack(spacing: 0) {
+                Circle().fill(Theme.live).frame(width: 9, height: 9)
+                Rectangle().fill(Theme.live.opacity(0.85)).frame(width: 2)
+            }
                 .frame(maxHeight: .infinity)
-                .offset(x: GuideView.channelWidth + CGFloat(offset) * perSecond - 1)
+                .offset(x: GuideView.channelWidth + CGFloat(offset) * perSecond - 4.5, y: -4)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
     }
 
     private func channelCell(_ ch: Channel) -> some View {
-        HStack(spacing: 8) {
-            Text(ch.label)
-                .font(.system(.callout, design: .rounded).weight(.semibold)).monospacedDigit()
-                .frame(width: 44, alignment: .leading)
+        HStack(spacing: 10) {
+            ChannelTile(ch: ch, size: CGSize(width: 50, height: 36))
             VStack(alignment: .leading, spacing: 1) {
-                Text(ch.name).font(.callout.weight(.medium)).lineLimit(1)
-                Text("ATSC \(ch.std)").font(.caption2).foregroundStyle(.secondary)
+                Text(ch.label)
+                    .font(.system(size: 12, weight: .bold, design: .rounded)).monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Text(ch.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
             }
             Spacer(minLength: 0)
         }
@@ -202,17 +238,8 @@ struct GuideView: View {
         let t = tv.now.timeIntervalSince1970
         let onNow = e.start <= t && t < e.end
         let selected = picked == Picked(channel: ch, event: e)
-        return VStack(alignment: .leading, spacing: 1) {
-            Text(e.title.isEmpty ? "Untitled" : e.title).font(.callout.weight(onNow ? .semibold : .regular)).lineLimit(1)
-            Text(timeRange(e)).font(.caption2).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-        }
-        .padding(.horizontal, 7)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(selected ? Color.accentColor.opacity(0.35) : (onNow ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.1))))
-        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
-        .contentShape(Rectangle())
+        return ProgramBlock(title: e.title.isEmpty ? "Untitled" : e.title, time: timeRange(e), onNow: onNow, selected: selected,
+                            progress: onNow ? (t - e.start) / max(1, e.dur) : nil)
         .onTapGesture(count: 2) { tv.play(ch) }
         .simultaneousGesture(TapGesture().onEnded { picked = Picked(channel: ch, event: e) })
         .help("\(e.title) · \(timeRange(e))")
@@ -225,9 +252,9 @@ struct GuideView: View {
     private func details(_ p: Picked) -> some View {
         let t = tv.now.timeIntervalSince1970
         let onNow = p.event.start <= t && t < p.event.end
-        let f = DateFormatter()
-        f.dateFormat = "EEE h:mm a"
+        let f = GuideView.dayTimeFormat
         return HStack(alignment: .center, spacing: 14) {
+            ChannelTile(ch: p.channel, size: CGSize(width: 56, height: 40))
             VStack(alignment: .leading, spacing: 3) {
                 Text(p.event.title.isEmpty ? "Untitled" : p.event.title).font(.headline)
                 Text("\(p.channel.label) \(p.channel.name) · \(f.string(from: Date(timeIntervalSince1970: p.event.start)))–\(TimeFormat.short.string(from: Date(timeIntervalSince1970: p.event.end))) · \(Int(p.event.dur / 60)) min")
@@ -235,7 +262,8 @@ struct GuideView: View {
             }
             Spacer()
             if onNow {
-                Text("On now").font(.caption.weight(.bold)).foregroundStyle(.red)
+                HStack(spacing: 4) { LiveDot(); Text("ON NOW") }
+                    .font(.system(size: 10, weight: .heavy)).foregroundStyle(Theme.live)
             }
             Button(onNow ? "Watch" : "Watch \(p.channel.label)") { tv.play(p.channel) }
                 .keyboardShortcut(.defaultAction)
@@ -246,5 +274,39 @@ struct GuideView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+}
+
+/// One program in the grid: accent-filled while it's on, with a progress line; a soft
+/// card otherwise; highlights on hover.
+private struct ProgramBlock: View {
+    let title: String
+    let time: String
+    let onNow: Bool
+    let selected: Bool
+    let progress: Double?
+    @State private var hover = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 12.5, weight: onNow ? .semibold : .medium)).lineLimit(1)
+            Text(time).font(.system(size: 10.5)).monospacedDigit().opacity(0.7).lineLimit(1)
+            if let p = progress {
+                ProgressCapsule(value: p, height: 2.5, tint: .white, track: .white.opacity(0.3)).padding(.top, 1)
+            }
+        }
+        .foregroundStyle(onNow ? Color.white : Color.primary)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(onNow ? AnyShapeStyle(Color.accentColor.gradient) : AnyShapeStyle(Color.secondary.opacity(hover ? 0.18 : 0.1)))
+                .brightness(onNow && hover ? 0.06 : 0)
+        )
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(selected ? Color.accentColor : (onNow ? .white.opacity(0.15) : .clear), lineWidth: selected ? 2 : 1))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.12), value: hover)
     }
 }

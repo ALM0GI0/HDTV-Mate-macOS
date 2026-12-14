@@ -54,6 +54,12 @@ final class MPVPlayer {
             ("terminal", "no"),
             ("audio-client-name", "HDTV Mate"),
             ("load-scripts", "no"),
+            // Audio in the Mac's language when a station has several (English, then the
+            // rest), instead of whichever track the station happens to list first.
+            ("alang", MPVPlayer.preferredLanguages()),
+            // Captions from the first field only (CC1). The second field carries the
+            // station's program data (XDS), which showed up as junk like "H@FOX NEWS SUNDAY".
+            ("sub-lavc-o", "data_field=first"),
             ("ytdl", "no"),
             ("demuxer-lavf-probe-info", "auto"),
             ("demuxer-lavf-analyzeduration", "1.5"),
@@ -185,6 +191,18 @@ final class MPVPlayer {
                        ("demuxer-max-back-bytes", String(bytes)), ("demuxer-max-bytes", String(bytes))] {
             set(k, v)
         }
+    }
+
+    /// "eng,en,spa,es" from the Mac's language list (3-letter codes for broadcasts).
+    static func preferredLanguages() -> String {
+        var out: [String] = []
+        for id in Locale.preferredLanguages {
+            let two = String(id.prefix(2)).lowercased()
+            let three = Locale(identifier: two).language.languageCode?.identifier(.alpha3) ?? ""
+            for c in [three, two] where !c.isEmpty && !out.contains(c) { out.append(c) }
+        }
+        if !out.contains("eng") { out += ["eng", "en"] }
+        return out.joined(separator: ",")
     }
 
     private func emitLog(_ line: String) {
