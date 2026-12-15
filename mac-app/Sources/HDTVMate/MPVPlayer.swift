@@ -66,6 +66,9 @@ final class MPVPlayer {
             // the same; mpv only decodes them and hands over the text and its position
             // ("sub-text/ass").
             ("sub-visibility", "no"),
+            // Forget decoded captions on every seek: mpv decodes them again from the
+            // buffer, and without this each skip back added another copy of each one.
+            ("sub-clear-on-seek", "yes"),
             ("ytdl", "no"),
             ("demuxer-lavf-probe-info", "auto"),
             ("demuxer-lavf-analyzeduration", "1.5"),

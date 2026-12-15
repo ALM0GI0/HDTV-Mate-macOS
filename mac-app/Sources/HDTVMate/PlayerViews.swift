@@ -144,19 +144,22 @@ struct CaptionBlock: Equatable {
         self.y = y
     }
 
-    /// ATSC 1.0: mpv's "sub-text/ass", one `{\an7}{\pos(x,y)}text` per line joined by `\N`.
+    /// ATSC 1.0: mpv's "sub-text/ass", one `{\an7}{\pos(x,y)}text` per line joined by `\N`
+    /// (and several captions on screen at once joined by newlines).
     /// ffmpeg lays the CEA-608 grid (15 rows) over the middle 80% of a 384×288 canvas.
     init(ass: String) {
         var lines: [String] = []
         var rows: [Int] = []
-        for segment in ass.components(separatedBy: "\\N") {
+        var seen = Set<String>()
+        for segment in ass.replacingOccurrences(of: "\n", with: "\\N").components(separatedBy: "\\N") {
             var text = "", tags = ""
             var inTag = false
             for c in segment {
                 if c == "{" { inTag = true } else if c == "}" { inTag = false } else if inTag { tags.append(c) } else { text.append(c) }
             }
             text = text.replacingOccurrences(of: "\\h", with: " ").trimmingCharacters(in: .whitespaces)
-            guard !text.isEmpty else { continue }
+            // the same line twice is one line (never stack copies)
+            guard !text.isEmpty, seen.insert(text).inserted else { continue }
             lines.append(text)
             if let r = tags.range(of: "\\pos("), let close = tags[r.upperBound...].firstIndex(of: ")") {
                 let xy = tags[r.upperBound..<close].split(separator: ",")

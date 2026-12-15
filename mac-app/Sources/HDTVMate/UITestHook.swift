@@ -81,6 +81,7 @@ enum UITestHook {
         case "state":
             note("state: " + stateJSON())
         case "stop": tv.stop()
+        case "skip": tv.skip(Double(a.count > 1 ? a[1] : "-10") ?? -10)
         case "step": tv.step(Int(a.count > 1 ? a[1] : "1") ?? 1)
         case "last": tv.playLastChannel()
         case "key":
