@@ -13,6 +13,8 @@ struct PlayerArea: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let theater: Bool
     let chromeVisible: Bool
+    /// Width of the picture's right side that signal details are lying over.
+    var covered: CGFloat = 0
     let onDoubleClick: () -> Void
 
     var body: some View {
@@ -26,10 +28,12 @@ struct PlayerArea: View {
                 .onTapGesture(count: 2) { onDoubleClick() }
                 .contextMenu { PictureMenu() }
             PlayerStateView(live: tv.live)
+                .padding(.trailing, covered)
             if tv.captionsOn && tv.playing != nil && tv.videoStarted {
                 CaptionOverlay(liftForControls: chromeVisible, theater: theater)
             }
             overlays
+                .padding(.trailing, covered)
         }
         .environment(\.colorScheme, .dark)
         .frame(minHeight: 280)

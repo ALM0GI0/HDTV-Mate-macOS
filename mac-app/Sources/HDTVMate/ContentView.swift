@@ -18,16 +18,25 @@ struct ContentView: View {
     /// Full screen: signal details slid in because the mouse reached the right edge.
     @State private var peekInspector = false
 
+    private static let panelWidth: CGFloat = 300
+    /// The narrowest the picture gets to make room for signal details beside it.
+    private static let minPicture: CGFloat = 360
+
     var body: some View {
         NavigationSplitView(columnVisibility: $columns) {
             ChannelList()
                 .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 380)
         } detail: {
             GeometryReader { g in
+                // Beside the picture whenever the picture keeps a usable size; only in a tiny
+                // window (or full screen) does the panel go over it, and then the controls and
+                // labels move into the part of the picture that's still showing.
+                let docked = !theater && tv.signalDetailsShown && g.size.width - Self.panelWidth >= Self.minPicture
+                let floating = (theater && (peekInspector || tv.inspectorInTheater)) || (!theater && tv.signalDetailsShown && !docked)
+                let covered: CGFloat = floating && !(theater && peekInspector && !tv.inspectorInTheater) ? Self.panelWidth : 0
                 HStack(spacing: 0) {
-                    stage(width: g.size.width)
-                    // only when there's room next to a usable picture (else it would squash it)
-                    if tv.signalDetailsShown && g.size.width >= 860 {
+                    stage(width: g.size.width - (docked ? Self.panelWidth : 0), covered: covered)
+                    if docked {
                         SignalPanel(live: tv.live)
                             .frame(width: 300)
                             .transition(reduceMotion ? .opacity : .move(edge: .trailing))
@@ -36,7 +45,7 @@ struct ContentView: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: tv.signalDetailsShown)
                 .overlay(alignment: .trailing) {
                     // full screen, or a window too narrow for the panel: slide it over the picture
-                    if (theater && (peekInspector || tv.inspectorInTheater)) || (!theater && tv.signalDetailsShown && g.size.width < 860) {
+                    if floating {
                         SignalPanel(live: tv.live)
                             .frame(width: 300)
                             .frame(maxHeight: .infinity)
@@ -115,9 +124,10 @@ struct ContentView: View {
 
     // MARK: - The picture and what floats over it
 
-    private func stage(width: CGFloat) -> some View {
+    /// `covered`: how much of the picture's right side signal details are lying over.
+    private func stage(width: CGFloat, covered: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
-            PlayerArea(theater: theater, chromeVisible: showChrome, onDoubleClick: toggleTheater)
+            PlayerArea(theater: theater, chromeVisible: showChrome, covered: covered, onDoubleClick: toggleTheater)
             // keeps the toolbar and the controls readable on bright pictures
             VStack(spacing: 0) {
                 LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
@@ -129,9 +139,10 @@ struct ContentView: View {
             .opacity(showChrome ? 1 : 0)
             .allowsHitTesting(false)
             if showChrome {
-                ControlBar(theater: theater)
+                ControlBar(theater: theater, compact: width - covered < 620)
                     .frame(maxWidth: theater ? 1040 : 880)
                     .padding(.horizontal, theater ? 40 : 18)
+                    .padding(.trailing, covered)
                     .padding(.bottom, theater ? 30 : 16)
                     .onHover { inside in
                         overControls = inside
@@ -148,7 +159,7 @@ struct ContentView: View {
                     // right edge: slide the signal details in (like the channel list on the left)
                     if p.x >= width - 4, !peekInspector {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { peekInspector = true }
-                    } else if peekInspector, p.x < width - 330 {
+                    } else if peekInspector, p.x < width - Self.panelWidth - 30 {
                         withAnimation(reduceMotion ? nil : .easeIn(duration: 0.2)) { peekInspector = false }
                     }
                 }
@@ -201,7 +212,10 @@ struct ContentView: View {
             .disabled(tv.scanning || !tv.driverOK || !tv.tunerConnected)
             .help(tv.tunerConnected ? "Scan for channels" : "Plug in the HDTV Mate to scan")
             Toggle(isOn: $tv.showInspector) {
-                Label("Signal Details", systemImage: "waveform.path.ecg.rectangle")
+                Label { Text("Signal Details") } icon: {
+                    // the same bars as the signal button in the controls
+                    SignalBars(quality: tv.signalQuality, active: tv.playing != nil)
+                }
             }
             .help("Show or hide signal details (⌥⌘I)")
         }

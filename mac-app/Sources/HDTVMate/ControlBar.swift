@@ -6,18 +6,31 @@ import SwiftUI
 struct ControlBar: View {
     @EnvironmentObject var tv: TVModel
     let theater: Bool
+    /// A narrow picture: pause and rewind get a row of their own, so every button still fits.
+    var compact = false
 
     var body: some View {
         VStack(spacing: 9) {
             ProgressRow(live: tv.live)
-            HStack(spacing: 12) {
-                NowPlayingInfo(live: tv.live)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if compact {
                 if tv.activeTimeshiftMinutes > 0 && tv.playing != nil {
                     TransportButtons(live: tv.live)
                 }
-                RightControls(theater: theater)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                HStack(spacing: 8) {
+                    NowPlayingInfo(live: tv.live)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    RightControls(theater: theater)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    NowPlayingInfo(live: tv.live)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if tv.activeTimeshiftMinutes > 0 && tv.playing != nil {
+                        TransportButtons(live: tv.live)
+                    }
+                    RightControls(theater: theater)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
             }
         }
         .buttonStyle(GlassIconButtonStyle())
