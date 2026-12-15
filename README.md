@@ -15,11 +15,11 @@ with the GTMedia HDTV Mate USB tuner and a native, cinema-style Mac app.
 &nbsp;
 [![License: MIT](https://img.shields.io/badge/license-MIT-30d158?style=for-the-badge)](#license)
 
-[**Download**](#download) &nbsp;·&nbsp; [Features](#features) &nbsp;·&nbsp; [Screenshots](#screenshots) &nbsp;·&nbsp; [Build from source](#build) &nbsp;·&nbsp; [Troubleshooting](#troubleshooting)
+[**Download**](#download) &nbsp;·&nbsp; [Features](#features) &nbsp;·&nbsp; [Screenshots](#screenshots) &nbsp;·&nbsp; [What's new](#whats-new) &nbsp;·&nbsp; [Build from source](#build) &nbsp;·&nbsp; [Troubleshooting](#troubleshooting)
 
 <br>
 
-<img src="docs/images/main-window.png" width="900" alt="The HDTV Mate window: a dark channel list with colored station tiles on the left, favorite channels as large tiles in the middle, and a floating glass control bar at the bottom">
+<img src="docs/images/main-window.png" width="900" alt="The HDTV Mate window: a dark channel list with colored station tiles on the left, favorite channels as large tiles in the middle, signal details on the right, and a floating glass control bar at the bottom">
 
 </div>
 
@@ -62,7 +62,7 @@ A real grid guide from the stations' own listings, often days ahead. It updates 
 <td valign="top">
 
 ### 📶 Signal details for aiming your antenna
-A large SNR gauge you can read from across the room, plus live signal, bitrate and error tiles with mini charts while you turn the antenna.
+A large SNR gauge you can read from across the room, plus live signal, bitrate and error tiles with mini charts while you turn the antenna. Click the signal bars (or press ⌥⌘I) and the panel opens beside the picture.
 
 </td>
 <td valign="top">
@@ -98,6 +98,16 @@ Native SwiftUI on Apple Silicon and Intel, with a dark cinema look, station tile
 <td width="30%" align="center"><img src="docs/images/signal-details.png" alt="Signal details panel: a green ring reading 30.7 dB SNR, Excellent, with tiles for signal level, SNR, bitrate and bit errors"><br><sub><b>Signal Details</b>: aim the antenna by the numbers</sub></td>
 </tr>
 </table>
+
+<a id="whats-new"></a>
+
+## 🆕 What's new
+
+- **0.4.3**: Signal details open beside the picture instead of covering the controls in smaller windows, and the button at the top shows the same signal bars as the one in the controls.
+- **0.4.2**: Captions on ATSC 1.0 channels no longer pile up or repeat after you skip back.
+- **0.4.1**: The toolbar buttons sit at the top left on every version of macOS.
+
+See the [Releases page](https://github.com/ALM0GI0/HDTV-Mate-macOS/releases) for the full notes of every version.
 
 <a id="download"></a>
 
