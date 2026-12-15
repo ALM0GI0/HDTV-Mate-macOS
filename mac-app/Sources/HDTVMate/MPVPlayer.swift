@@ -67,7 +67,8 @@ final class MPVPlayer {
             // ("sub-text/ass").
             ("sub-visibility", "no"),
             // Forget decoded captions on every seek: mpv decodes them again from the
-            // buffer, and without this each skip back added another copy of each one.
+            // buffer, and without this each skip back added another copy of each one
+            // (see also seek(to:)).
             ("sub-clear-on-seek", "yes"),
             ("ytdl", "no"),
             ("demuxer-lavf-probe-info", "auto"),
@@ -259,6 +260,19 @@ final class MPVPlayer {
     }
 
     func load(_ path: String) { command(["loadfile", path, "replace"]) }
+
+    /// Jump to a time in the rewind buffer, then switch the caption track off and on.
+    /// mpv keeps the captions it pulls out of the video in that buffer too, and decoding
+    /// the same pictures again after a jump adds a second copy behind the first. Once
+    /// playback caught up, the decoder got the old copy in a burst and earlier captions
+    /// came back on screen (more with every skip). Switching the track off empties its
+    /// part of the buffer; with a live stream nothing is re-read, so only the captions
+    /// decoded from here on are used.
+    func seek(to time: Double) {
+        command(["seek", String(format: "%.3f", time), "absolute"])
+        command(["set", "sid", "no"])
+        command(["set", "sid", "auto"])
+    }
     func stop() { command(["stop"]) }
     /// Non-blocking property change (the main thread also renders, so it must never wait on mpv).
     func set(_ property: String, _ value: String) {

@@ -589,14 +589,14 @@ final class TVModel: ObservableObject {
         guard canTimeshift, let t = timeshift else { return }
         let target = min(t.end - 1, max(t.start, time))
         seekTarget = (target, Date())
-        player.command(["seek", String(format: "%.3f", target), "absolute"])
+        player.seek(to: target)
         soonRefresh()
     }
 
     func goLive() {
         guard canTimeshift, let t = timeshift else { return }
         seekTarget = nil
-        player.command(["seek", String(format: "%.3f", t.end - 1), "absolute"])
+        player.seek(to: t.end - 1)
         player.set("pause", "no")
         soonRefresh()
     }
@@ -1002,6 +1002,12 @@ final class TVModel: ObservableObject {
         timeshift = nil
         activeTimeshiftMinutes = timeshiftMinutesThatFit()
         player.configureTimeshift(minutes: activeTimeshiftMinutes, dir: TVModel.timeshiftDir)
+        // ATSC 1.0 captions ride inside the pictures, so a skip must decode every picture
+        // between the keyframe and where it lands: by default mpv leaves some out, and the
+        // caption bytes it then gets come out of order (scrambled letters). Cheap for
+        // MPEG-2, and it shows the caption that's on screen there right away. NextGen
+        // captions don't come from the video, so its heavier pictures can still be skipped.
+        player.set("hr-seek-framedrop", ch.isATSC3 ? "yes" : "no")
         job = Job.spawn(cmd, env: env, stdoutFD: fds[1],
                         onLine: { [weak self] l in self?.handleLine(l) },
                         onExit: { [weak self] s in self?.jobExited(s) })
